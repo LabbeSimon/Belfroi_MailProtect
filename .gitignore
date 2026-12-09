@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.svbin
+*.db
+*.db-wal
+*.db-shm
+/config.json

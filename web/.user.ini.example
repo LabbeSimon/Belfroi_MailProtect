@@ -1,0 +1,4 @@
+[PHP]
+; Copier en .user.ini à la racine du site (PHP-FPM) et adapter les chemins.
+; Le dossier de la configuration DOIT être autorisé, sinon le site ne peut pas la lire.
+open_basedir=/srv/belfroi-mail-protect/:/var/lib/belfroi-mail-protect/:/etc/belfroi-mail-protect/:/tmp/

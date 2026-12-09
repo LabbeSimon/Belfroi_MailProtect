@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-init-db — crée (ou complète) la base SQLite de Belfroi Mail Protect.
+
+Usage : bmp-init-db [--config /etc/belfroi-mail-protect/config.json] [--schema chemin/schema.sql]
+
+Idempotent : les tables existantes ne sont pas touchées. Sur une base neuve, le mode
+est fixé à « observe » : rien n'est retenu tant que vous n'avez pas activé la protection
+depuis le tableau de bord.
+"""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SCHEMA = os.path.join(HERE, "..", "service", "schema.sql")
+if not os.path.exists(DEFAULT_SCHEMA):
+    DEFAULT_SCHEMA = "/usr/share/belfroi-mail-protect/schema.sql"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Crée la base de Belfroi Mail Protect.")
+    ap.add_argument("--config", default=os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json"))
+    ap.add_argument("--schema", default=DEFAULT_SCHEMA)
+    args = ap.parse_args()
+    with open(args.config, encoding="utf-8") as f:
+        cfg = json.load(f)
+    path = cfg.get("database") or "/var/lib/belfroi-mail-protect/bmp.db"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(args.schema, encoding="utf-8") as f:
+        schema = f.read()
+    db = sqlite3.connect(path)
+    db.executescript(schema)
+    db.execute("INSERT OR IGNORE INTO settings(k, v) VALUES ('mode', 'observe')")
+    db.commit()
+    legacy = db.execute("SELECT v FROM settings WHERE k='protected'").fetchone()
+    db.close()
+    print(f"Base prête : {path}")
+    if legacy:
+        print("Note : le réglage « protected » de la base n'est plus lu ; la liste des boîtes "
+              "vient de protected_mailboxes dans la configuration.", file=sys.stderr)
+    print("Droits attendus : dossier <utilisateur web>:<groupe du livreur Dovecot> 2770, base 660.")
+
+
+if __name__ == "__main__":
+    main()

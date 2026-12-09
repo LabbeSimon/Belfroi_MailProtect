@@ -1,0 +1,10 @@
+Options -Indexes
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^c/([A-Za-z0-9_-]{16,64})/?$ c.php?t=$1 [L,QSA]
+    RewriteRule ^health/?$ health.php [L]
+    RewriteRule ^(app|login|logout|apercu)/?$ $1.php [L,QSA]
+</IfModule>
+<FilesMatch "^(lib(-apercu)?\.php|.*\.(sql|db|bak|log))$">
+    Require all denied
+</FilesMatch>

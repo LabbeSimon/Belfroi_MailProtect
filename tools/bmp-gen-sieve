@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-gen-sieve — génère les deux scripts sieve globaux de Belfroi Mail Protect depuis la configuration.
+
+  belfroi-protect.sieve   (sieve_before2) : boîtes protégées -> bmp-check, quarantaine, bandeau, Junk
+  spam-to-folder.sieve  (sieve_before)  : boîtes NON protégées -> X-Spam: Yes rangé dans Junk
+
+La liste des boîtes protégées n'existe qu'à un endroit : protected_mailboxes dans config.json.
+
+Usage : bmp-gen-sieve [--config chemin] [--output-dir dossier] [--stdout]
+Après génération, compilez : sievec <dossier>/belfroi-protect.sieve && sievec <dossier>/spam-to-folder.sieve
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+ADDR = re.compile(r"^[^\s\"\\@]+@[^\s\"\\@]+\.[^\s\"\\@]+$")
+
+
+def q(s):
+    """Chaîne sieve entre guillemets."""
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def str_list(items):
+    return "[" + ", ".join(q(x) for x in items) + "]"
+
+
+def mailboxes(cfg):
+    boxes = []
+    for b in cfg.get("protected_mailboxes", []):
+        b = str(b).strip().lower()
+        if not b:
+            continue
+        if not ADDR.match(b):
+            raise SystemExit(f"bmp-gen-sieve : adresse invalide dans protected_mailboxes : {b!r}")
+        if b not in boxes:
+            boxes.append(b)
+    return boxes
+
+
+def gen_protect(cfg):
+    boxes = mailboxes(cfg)
+    folders = cfg.get("folders") or {}
+    quarantine = folders.get("quarantine") or "Quarantaine"
+    junk = folders.get("junk") or "Junk"
+    banner = cfg.get("banner", True)
+    head = ("# Belfroi Mail Protect — généré par tools/bmp-gen-sieve, ne pas modifier à la main.\n"
+            "# sieve_before2 : verdict de bmp-check pour les boîtes protégées.\n"
+            "# Règle d'or : si bmp-check échoue, « execute » est faux et le message suit le circuit normal.\n")
+    if not boxes:
+        return head + "# Aucune boîte protégée dans la configuration.\n"
+    filt = (f'    if string :matches "${{bmp_verdict}}" "allow|*" {{\n'
+            f'      filter "bmp-banner" ["${{1}}"];\n'
+            f'    }}\n') if banner else ""
+    return (head
+            + 'require ["fileinto", "mailbox", "variables", "envelope", "vnd.dovecot.execute", '
+            + ('"vnd.dovecot.filter", ' if banner else "")
+            + '"vnd.dovecot.environment", "environment"];\n\n'
+            + f'if environment :is "vnd.dovecot.username" {str_list(boxes)} {{\n'
+            + '  set "bmp_box" "";\n'
+            + '  if environment :matches "vnd.dovecot.username" "*" { set :lower "bmp_box" "${1}"; }\n'
+            + '  set "bmp_from" "";\n'
+            + '  if envelope :all :matches "from" "*" { set "bmp_from" "${1}"; }\n'
+            + '  if execute :pipe :output "bmp_verdict" "bmp-check" ["${bmp_box}", "${bmp_from}"] {\n'
+            + '    if string :matches "${bmp_verdict}" "quarantine*" {\n'
+            + f'      fileinto :create {q(quarantine)};\n'
+            + '      stop;\n'
+            + '    }\n'
+            + filt
+            + '  }\n'
+            + '  if header :is "X-Spam" "Yes" {\n'
+            + f'    fileinto {q(junk)};\n'
+            + '    stop;\n'
+            + '  }\n'
+            + '}\n')
+
+
+def gen_spam(cfg):
+    boxes = mailboxes(cfg)
+    junk = (cfg.get("folders") or {}).get("junk") or "Junk"
+    head = ("# Belfroi Mail Protect — généré par tools/bmp-gen-sieve, ne pas modifier à la main.\n"
+            "# sieve_before : spam (X-Spam: Yes) rangé dans Junk, sauf pour les boîtes protégées\n"
+            "# (pour elles, belfroi-protect.sieve décide).\n")
+    if not boxes:
+        return (head + 'require ["fileinto"];\n'
+                + f'if header :is "X-Spam" "Yes" {{\n        fileinto {q(junk)};\n}}\n')
+    return (head
+            + 'require ["fileinto", "environment", "vnd.dovecot.environment", "variables"];\n\n'
+            + 'if allof (header :is "X-Spam" "Yes",\n'
+            + f'          not environment :is "vnd.dovecot.username" {str_list(boxes)}) {{\n'
+            + f'        fileinto {q(junk)};\n'
+            + '}\n')
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Génère les scripts sieve de Belfroi Mail Protect.")
+    ap.add_argument("--config", default=os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json"))
+    ap.add_argument("--output-dir", help="dossier de sortie (défaut : sieve_dir de la configuration)")
+    ap.add_argument("--stdout", action="store_true", help="affiche les scripts au lieu de les écrire")
+    args = ap.parse_args()
+    with open(args.config, encoding="utf-8") as f:
+        cfg = json.load(f)
+    out = {"belfroi-protect.sieve": gen_protect(cfg), "spam-to-folder.sieve": gen_spam(cfg)}
+    if args.stdout:
+        for name, text in out.items():
+            print(f"### {name}\n{text}")
+        return
+    outdir = args.output_dir or cfg.get("sieve_dir") or "/usr/lib/dovecot/sieve"
+    for name, text in out.items():
+        path = os.path.join(outdir, name)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        print(f"écrit : {path}")
+    print("\nÀ faire maintenant (sinon Dovecot garde l'ancienne version compilée) :", file=sys.stderr)
+    for name in out:
+        print(f"  sievec {os.path.join(outdir, name)}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

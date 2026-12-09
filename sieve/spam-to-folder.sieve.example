@@ -1,0 +1,9 @@
+# Belfroi Mail Protect — généré par tools/bmp-gen-sieve, ne pas modifier à la main.
+# sieve_before : spam (X-Spam: Yes) rangé dans Junk, sauf pour les boîtes protégées
+# (pour elles, belfroi-protect.sieve décide).
+require ["fileinto", "environment", "vnd.dovecot.environment", "variables"];
+
+if allof (header :is "X-Spam" "Yes",
+          not environment :is "vnd.dovecot.username" ["contact@example.org", "alice@example.org"]) {
+        fileinto "Junk";
+}

@@ -1,0 +1,45 @@
+{
+  "public_host": "protect.example.org",
+  "organization": "Example",
+  "database": "/var/lib/belfroi-mail-protect/bmp.db",
+  "maildir": "/var/vmail/%d/%n",
+
+  "protected_mailboxes": [
+    "contact@example.org",
+    "alice@example.org"
+  ],
+  "owners": {
+    "alice@example.org": ["contact@example.org", "alice@example.org"]
+  },
+
+  "trusted_domains": ["example.org", "example.net"],
+  "mta_hostnames": ["mail.example.org"],
+
+  "from_address": "no-reply@example.org",
+  "digest_hour": 9,
+  "challenge_dedup_days": 7,
+  "challenge_valid_days": 14,
+  "challenges_per_hour": 20,
+
+  "banner": true,
+  "banner_language": "fr",
+  "transactional_regex": "",
+
+  "folders": {
+    "quarantine": "Quarantaine",
+    "junk": "Junk",
+    "sent": "Sent",
+    "trash": "Trash"
+  },
+
+  "timezone": "Europe/Paris",
+  "landing_page": false,
+  "public_stats_mailbox": "",
+  "leads_to": "",
+  "promo_url": "",
+
+  "log_file": "/var/log/belfroi-mailprotect.log",
+  "sendmail": "/usr/sbin/sendmail",
+  "sieve_dir": "/usr/lib/dovecot/sieve",
+  "rspamd_maps_dir": "/etc/rspamd/local.d/maps"
+}

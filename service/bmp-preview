@@ -1,0 +1,1246 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-preview — aperçu sûr des messages en quarantaine (Belfroi Mail Protect).
+
+Le tableau de bord ne lit jamais les boîtes. Quand le titulaire ouvre un message retenu, le site
+dépose une demande dans la table `previews` ; ce service la traite en moins d'une seconde :
+
+  - il retrouve le fichier dans le dossier Maildir de quarantaine (lecture seule du fichier : aucun
+    drapeau IMAP n'est modifié, le message n'est ni libéré ni marqué comme lu) ;
+  - il décode le message (MIME, quoted-printable, base64, jeux de caractères) ;
+  - il produit un aperçu NETTOYÉ : texte brut, HTML reconstruit à partir d'une liste blanche de balises,
+    d'attributs et de propriétés CSS (aucun script, formulaire, cadre, ressource distante), liens
+    désarmés et analysés (domaine réel, texte trompeur, punycode, IP…), pièces jointes décrites sans
+    jamais être servies, en-têtes et résultats SPF / DKIM / DMARC / rspamd ;
+  - il écrit le résultat (JSON) dans la base ; l'aperçu complet est effacé au bout de quelques heures,
+    seul l'extrait de deux lignes affiché dans la liste est gardé tant que le message est retenu.
+
+Il remplit aussi, en tâche de fond, l'extrait des messages retenus récemment.
+
+Sécurité : à lancer sous l'utilisateur de livraison Dovecot (lecture des Maildir), sans réseau
+(voir systemd/bmp-preview.service). Le HTML produit est en plus affiché par le site dans une iframe
+sandbox sans scripts, avec une CSP qui interdit toute ressource distante.
+
+Usage :
+  bmp-preview              service (boucle)
+  bmp-preview --file F     affiche l'aperçu JSON d'un fichier .eml (essais, tests)
+  bmp-preview --once       traite les demandes en attente puis s'arrête
+
+Configuration : /etc/belfroi-mail-protect/config.json (ou BMP_CONFIG) — clés database,
+maildir (gabarit, %d = domaine, %n = partie locale, %u = adresse complète), folders.quarantine,
+protected_mailboxes. Les variables BMP_DB, BMP_MAILDIR et BMP_QUARANTINE ont priorité.
+"""
+import base64
+import binascii
+import datetime
+import html
+import io
+import ipaddress
+import json
+import os
+import re
+import signal
+import sqlite3
+import sys
+import time
+import traceback
+import unicodedata
+import zipfile
+from email import policy
+from email.header import decode_header, make_header
+from email.parser import BytesParser
+from email.utils import getaddresses, parseaddr
+from html.parser import HTMLParser
+from urllib.parse import unquote, urlsplit
+
+CONFIG = os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json")
+DB = "/var/lib/belfroi-mail-protect/bmp.db"
+MAILDIR = "/var/vmail/%d/%n"
+QUARANTINE = "Quarantaine"
+PROTECTED = None          # None = réglage « protected » de la base (anciennes installations)
+
+MAX_RAW = 25 * 1024 * 1024        # au-delà : en-têtes seulement
+MAX_TEXT = 60000                  # caractères de texte gardés
+MAX_HTML = 600000                 # caractères de HTML nettoyé gardés
+MAX_LINKS = 150
+MAX_PARTS = 400
+MAX_IMG = 1024 * 1024             # image intégrée (cid:/data:) la plus lourde affichée
+MAX_IMG_TOTAL = 3 * 1024 * 1024
+SNIPPET_LEN = 240
+PARSE_TIMEOUT = 20                # secondes par message
+KEEP_FULL_HOURS = 6               # l'aperçu complet est effacé ensuite (l'extrait reste)
+BACKFILL_DAYS = 30
+
+# ---------------------------------------------------------------------------- configuration
+
+
+def load_config():
+    global DB, MAILDIR, QUARANTINE, PROTECTED
+    cfg = {}
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    DB = os.environ.get("BMP_DB") or cfg.get("database") or DB
+    MAILDIR = os.environ.get("BMP_MAILDIR") or cfg.get("maildir") or MAILDIR
+    QUARANTINE = os.environ.get("BMP_QUARANTINE") or (cfg.get("folders") or {}).get("quarantine") or QUARANTINE
+    if cfg.get("protected_mailboxes"):
+        PROTECTED = [str(x).strip().lower() for x in cfg["protected_mailboxes"] if str(x).strip()]
+
+
+def log(msg):
+    sys.stderr.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    sys.stderr.flush()
+
+
+# ---------------------------------------------------------------------------- texte
+
+INVISIBLE = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029"
+                       "\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufeff\uffa0]")
+BIDI = re.compile("[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(s, limit=MAX_TEXT):
+    """Texte affichable : fins de ligne normalisées, caractères de contrôle et d'inversion retirés."""
+    s = (s or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = CONTROL.sub("", BIDI.sub("", s))
+    s = re.sub(r"[ \t\u00a0]+\n", "\n", s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip("\n")
+    return s[:limit]
+
+
+def snippet_of(text):
+    lines = [ln for ln in (text or "").split("\n") if not ln.lstrip().startswith(">")]
+    s = INVISIBLE.sub("", " ".join(lines))
+    s = re.sub(r"\s+", " ", s.replace("\u00a0", " ")).strip()
+    return s[:SNIPPET_LEN]
+
+
+def one_line(s, limit=300):
+    s = INVISIBLE.sub("", CONTROL.sub("", str(s or "")))
+    return re.sub(r"\s+", " ", s).strip()[:limit]
+
+
+def part_text(part):
+    """Contenu texte d'une partie, décodé (QP/base64 + jeu de caractères), sans jamais lever."""
+    try:
+        return part.get_content()
+    except Exception:
+        pass
+    try:
+        raw = part.get_payload(decode=True) or b""
+    except Exception:
+        return ""
+    for cs in (part.get_content_charset() or "utf-8", "utf-8", "cp1252"):
+        try:
+            return raw.decode(cs)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------------------- domaines et liens
+
+# Suffixes sous lesquels chaque sous-domaine appartient à quelqu'un d'autre (liste courte, sans PSL complète).
+MULTI_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "ne.jp",
+    "or.jp", "com.br", "com.cn", "com.tr", "co.za", "com.mx", "co.in", "co.il", "com.sg", "com.hk",
+    "com.tw", "co.kr", "com.ar", "com.co", "com.pl", "com.ua", "com.ru", "gouv.fr", "asso.fr", "nom.fr",
+    "gv.at", "co.at", "or.at",
+    # hébergements où le sous-domaine est le vrai propriétaire (fréquents en hameçonnage)
+    "github.io", "gitlab.io", "herokuapp.com", "blogspot.com", "web.app", "firebaseapp.com",
+    "netlify.app", "vercel.app", "pages.dev", "workers.dev", "r2.dev", "azurewebsites.net",
+    "cloudfront.net", "appspot.com", "wixsite.com", "weebly.com", "glitch.me", "ngrok.io",
+    "ngrok-free.app", "000webhostapp.com", "sharepoint.com", "myshopify.com", "webflow.io",
+    "framer.app", "godaddysites.com", "square.site", "s3.amazonaws.com", "blob.core.windows.net", "web.core.windows.net", "ipfs.io", "dweb.link",
+    "repl.co", "replit.app", "onrender.com", "fly.dev", "surge.sh", "translate.goog",
+}
+SHORTENERS = {
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "rebrand.ly", "cutt.ly",
+    "shorturl.at", "rb.gy", "t.ly", "tiny.cc", "lnkd.in", "s.id", "v.gd", "qrco.de", "bl.ink", "short.io",
+}
+
+
+def registrable(host):
+    """Domaine « réel » approché : deux derniers labels, trois sous un suffixe connu."""
+    host = (host or "").strip(".").lower()
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host
+    except ValueError:
+        pass
+    labels = host.split(".")
+    for n in (3, 2):
+        if len(labels) > n and ".".join(labels[-n:]) in MULTI_SUFFIXES:
+            return ".".join(labels[-(n + 1):])
+    return ".".join(labels[-2:])
+
+
+def to_ascii(host):
+    if all(ord(ch) < 128 for ch in host):
+        return host
+    try:
+        return host.encode("idna").decode("ascii")
+    except Exception:
+        return host
+
+
+def host_display(host):
+    """(hôte affiché, avertissements) : décode le punycode, signale les caractères non latins."""
+    warns = []
+    shown = host
+    if any(ord(ch) > 127 for ch in host):
+        warns.append("Nom de domaine en caractères non latins : il peut imiter un domaine connu.")
+    elif any(lbl.startswith("xn--") for lbl in host.split(".")):
+        try:
+            shown = host.encode("ascii").decode("idna")
+        except Exception:
+            shown = host
+        warns.append(f"Nom de domaine internationalisé ({host}) : il peut imiter un domaine connu.")
+    return shown, warns
+
+
+TEXT_URL = re.compile(r"^\s*(?:(?:https?|ftp)://)?(?:www\.)?((?:[\w-]+\.)+[a-z\u00a1-\uffff]{2,24})(?::\d+)?(?:[/?#]\S*)?\s*$",
+                      re.I)
+URL_IN_TEXT = re.compile(r"\b(?:https?://|www\.)[^\s<>\"'\]\)]{3,}", re.I)
+
+
+def analyse_url(href, text=""):
+    """Décrit un lien sans jamais le suivre. Retourne None si ce n'est pas un lien à proposer."""
+    href = re.sub(r"[\x00-\x20\x7f]+", "", href or "")  # comme les navigateurs : blancs et contrôles ignorés
+    if not href or href.startswith("#"):
+        return None
+    try:
+        u = urlsplit(href)
+    except ValueError:
+        return {"kind": "blocked", "url": href[:300], "reason": "adresse illisible"}
+    scheme = (u.scheme or "").lower()
+    text = one_line(text, 200)
+    if scheme == "mailto":
+        addr = unquote(u.path)[:200]
+        return {"kind": "mailto", "url": "mailto:" + addr, "text": text, "host": addr.split("@")[-1].lower(),
+                "domain": registrable(addr.split("@")[-1]), "warnings": []}
+    if scheme == "tel":
+        return {"kind": "tel", "url": "tel:" + unquote(u.path)[:40], "text": text, "warnings": []}
+    if scheme not in ("http", "https"):
+        return {"kind": "blocked", "url": href[:300], "text": text,
+                "reason": f"lien {scheme or 'relatif'} neutralisé" if scheme else "lien relatif neutralisé"}
+    try:
+        host = (u.hostname or "").lower()
+        port = u.port
+    except ValueError:
+        return {"kind": "blocked", "url": href[:300], "text": text, "reason": "adresse illisible"}
+    if not host:
+        return {"kind": "blocked", "url": href[:300], "text": text, "reason": "adresse sans domaine"}
+    warns = []
+    shown, w = host_display(host)
+    warns += w
+    ascii_host = to_ascii(host)
+    is_ip = False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        is_ip = True
+        warns.append("Le lien pointe vers une adresse IP, pas vers un nom de domaine.")
+    except ValueError:
+        pass
+    if u.username or u.password or "@" in (u.netloc or ""):
+        warns.append("L’adresse contient « …@ » : tout ce qui précède le @ est ignoré, seul "
+                     f"{ascii_host} compte.")
+    domain = registrable(ascii_host)
+    shown_domain = registrable(shown)
+    if domain in SHORTENERS or ascii_host in SHORTENERS:
+        warns.append("Lien raccourci : la vraie destination est masquée.")
+    if port and port not in (80, 443):
+        warns.append(f"Port inhabituel ({port}).")
+    mismatch = False
+    m = TEXT_URL.match(text) if text else None
+    if m and not is_ip:
+        t_host = m.group(1).lower().rstrip(".")
+        if registrable(to_ascii(t_host)) != domain:
+            mismatch = True
+            alias = f" (qui s’affiche « {shown_domain} »)" if shown_domain != domain else ""
+            warns.insert(0, f"Le texte affiche « {t_host} » mais le lien mène à {domain}{alias}.")
+    rest = href[len(scheme) + 3:]
+    at = rest.find(u.netloc) if u.netloc else -1
+    tail = rest[at + len(u.netloc):] if at >= 0 else ""
+    prefix = ascii_host[: len(ascii_host) - len(domain)] if ascii_host.endswith(domain) else ""
+    return {
+        "kind": "web", "url": href[:2000], "scheme": scheme, "text": text,
+        "host": ascii_host, "host_unicode": shown if shown != ascii_host else "", "host_prefix": prefix,
+        "domain": domain or ascii_host,
+        "port": port if port and port not in (80, 443) else None,
+        "tail": tail[:400], "http": scheme == "http", "mismatch": mismatch, "warnings": warns,
+    }
+
+
+# ---------------------------------------------------------------------------- nettoyage HTML
+
+ALLOWED_TAGS = {
+    "a", "abbr", "address", "article", "b", "bdi", "big", "blockquote", "br", "caption", "center", "cite",
+    "code", "col", "colgroup", "dd", "del", "dfn", "div", "dl", "dt", "em", "figcaption", "figure", "font",
+    "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "img", "ins", "kbd", "li", "main",
+    "mark", "ol", "p", "pre", "q", "s", "samp", "section", "small", "span", "strike", "strong", "sub",
+    "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "tt", "u", "ul", "var", "wbr",
+}
+VOID = {"br", "hr", "img", "wbr", "col"}
+# Contenu jeté avec la balise
+DROP_CONTENT = {
+    "script", "style", "iframe", "object", "applet", "noscript", "noembed", "noframes", "template", "svg",
+    "math", "title", "xmp", "plaintext", "video", "audio", "canvas", "select", "textarea", "map", "dialog",
+    "frameset", "datalist", "portal", "fencedframe",
+}
+# Balises vides dangereuses (jetées, sans contenu à sauter)
+DROP_VOID = {"embed", "frame", "source", "track", "param", "area", "base", "link", "meta", "input", "keygen",
+             "image"}
+BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "hr",
+         "section", "article", "header", "footer", "dt", "dd", "pre", "ul", "ol", "center", "address",
+         "figure", "caption", "main"}
+
+NUM = re.compile(r"^\d{1,4}(?:%|px)?$")
+COLOR = re.compile(r"^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,25}|rgba?\([\d\s.,%]{3,40}\))$")
+ENUMS = {
+    "align": {"left", "right", "center", "justify", "middle", "top", "bottom", "absmiddle", "baseline"},
+    "valign": {"top", "middle", "bottom", "baseline"},
+    "dir": {"ltr", "rtl", "auto"},
+    "type": {"1", "a", "A", "i", "I", "disc", "circle", "square"},
+    "scope": {"row", "col", "rowgroup", "colgroup"},
+}
+COMMON_ATTRS = {"align", "valign", "dir", "lang", "title", "style", "width", "height", "bgcolor"}
+TAG_ATTRS = {
+    "img": {"alt", "border", "hspace", "vspace"},
+    "font": {"color", "size", "face"},
+    "table": {"border", "cellpadding", "cellspacing"},
+    "td": {"colspan", "rowspan", "nowrap", "scope"},
+    "th": {"colspan", "rowspan", "nowrap", "scope"},
+    "col": {"span"}, "colgroup": {"span"},
+    "ol": {"start", "type", "reversed"}, "ul": {"type"}, "li": {"value", "type"},
+    "time": {"datetime"}, "abbr": {"title"},
+}
+
+CSS_PROPS = {
+    "color", "background-color", "background", "font", "font-family", "font-size", "font-style", "font-weight",
+    "font-variant", "text-align", "text-decoration", "text-decoration-line", "text-decoration-color",
+    "text-transform", "text-indent", "line-height", "letter-spacing", "word-spacing", "white-space",
+    "word-break", "word-wrap", "overflow-wrap", "vertical-align", "direction", "unicode-bidi",
+    "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "border", "border-top", "border-right", "border-bottom", "border-left", "border-color", "border-style",
+    "border-width", "border-radius", "border-collapse", "border-spacing",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+    "border-top-left-radius", "border-top-right-radius", "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "width", "max-width", "min-width", "height", "max-height", "min-height",
+    "display", "list-style", "list-style-type", "list-style-position", "table-layout", "text-overflow",
+    "overflow", "float", "clear", "opacity", "visibility", "box-sizing", "caption-side", "empty-cells",
+}
+CSS_ENUMS = {
+    "display": {"block", "inline", "inline-block", "none", "table", "table-row", "table-cell", "list-item",
+                "table-row-group", "table-header-group", "table-footer-group", "flex", "inline-flex"},
+    "overflow": {"hidden", "visible", "auto"},
+    "float": {"left", "right", "none"},
+}
+CSS_BAD = re.compile(r"url\s*\(|expression|script|@|\\|<|>|/\*|\b(?:attr|var|env|image-set|image|src|"
+                     r"element|paint|cross-fade)\s*\(|behavior|binding", re.I)
+CSS_CHARS = re.compile(r"^[\w\s#%(),.!'\"+\-/]*$")
+IMG_MAGIC = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",), "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"), "image/webp": (b"RIFF",),
+}
+
+
+def clean_style(value, stats):
+    out = []
+    for decl in (value or "").split(";"):
+        if ":" not in decl:
+            continue
+        prop, val = decl.split(":", 1)
+        prop = prop.strip().lower()
+        val = re.sub(r"\s*!\s*important\s*$", "", val.strip(), flags=re.I)
+        if re.search(r"url\s*\(", val, re.I):
+            stats["remote_css"] += 1
+            continue
+        if prop not in CSS_PROPS or not val or len(val) > 200:
+            continue
+        if CSS_BAD.search(val) or not CSS_CHARS.match(val):
+            continue
+        if prop in CSS_ENUMS and val.lower() not in CSS_ENUMS[prop]:
+            continue
+        out.append(f"{prop}:{val}")
+    return ";".join(out)
+
+
+def image_data_uri(ctype, data):
+    ctype = (ctype or "").lower()
+    if ctype == "image/jpg":
+        ctype = "image/jpeg"
+    if ctype not in IMG_MAGIC or not data or len(data) > MAX_IMG:
+        return None
+    if not any(data.startswith(m) for m in IMG_MAGIC[ctype]):
+        return None
+    if ctype == "image/webp" and data[8:12] != b"WEBP":
+        return None
+    return f"data:{ctype};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+class Sanitizer(HTMLParser):
+    """Reconstruit le HTML d'un mail à partir de la liste blanche : rien du document d'origine n'est
+    recopié tel quel (noms de balises de la liste, attributs filtrés et échappés, texte échappé)."""
+
+    def __init__(self, cid_images):
+        super().__init__(convert_charrefs=True)
+        self.cids = cid_images
+        self.out = []
+        self.size = 0
+        self.truncated = False
+        self.stack = []
+        self.skip = None          # (balise, profondeur) dont le contenu est jeté
+        self.text = []
+        self.links = []
+        self.link_stack = []      # liens ouverts : [index dans self.links ou None, texte]
+        self.img_budget = MAX_IMG_TOTAL
+        self.stats = {"remote_images": 0, "trackers": 0, "remote_css": 0, "scripts": 0, "forms": 0,
+                      "frames": 0, "objects": 0, "styles": 0, "blocked_links": 0, "inline_images": 0}
+
+    # -- sortie
+    def emit(self, s):
+        if self.truncated:
+            return
+        if self.size + len(s) > MAX_HTML:
+            self.truncated = True
+            return
+        self.out.append(s)
+        self.size += len(s)
+
+    def attr_html(self, attrs):
+        return "".join(f' {k}="{html.escape(v, quote=True)}"' for k, v in attrs)
+
+    # -- comptage des contenus retirés
+    def count_drop(self, tag):
+        if tag == "script":
+            self.stats["scripts"] += 1
+        elif tag == "style":
+            self.stats["styles"] += 1
+        elif tag in ("iframe", "frame", "frameset", "portal", "fencedframe"):
+            self.stats["frames"] += 1
+        elif tag in ("object", "embed", "applet", "video", "audio", "canvas"):
+            self.stats["objects"] += 1
+        elif tag in ("link",):
+            self.stats["remote_css"] += 1
+
+    # -- attributs
+    def filter_attrs(self, tag, attrs):
+        allowed = COMMON_ATTRS | TAG_ATTRS.get(tag, set())
+        out = []
+        for k, v in attrs:
+            k = (k or "").lower()
+            v = "" if v is None else str(v)
+            if k.startswith("on"):
+                self.stats["scripts"] += 1
+                continue
+            if k == "background" and re.match(r"\s*(https?:)?//", v, re.I):
+                self.stats["remote_images"] += 1
+                continue
+            if k not in allowed:
+                continue
+            if k == "style":
+                v = clean_style(v, self.stats)
+                if not v:
+                    continue
+            elif k in ("width", "height", "border", "cellpadding", "cellspacing", "colspan", "rowspan",
+                       "span", "start", "value", "size", "hspace", "vspace"):
+                if not NUM.match(v.strip()):
+                    continue
+                v = v.strip()
+            elif k in ("bgcolor", "color"):
+                if not COLOR.match(v.strip()):
+                    continue
+                v = v.strip()
+            elif k in ENUMS:
+                if v.strip() not in ENUMS[k] and v.strip().lower() not in ENUMS[k]:
+                    continue
+                v = v.strip()
+            elif k == "face":
+                if not re.match(r"^[\w\s,'\"-]{1,100}$", v):
+                    continue
+            elif k == "lang":
+                if not re.match(r"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$", v):
+                    continue
+            elif k in ("nowrap", "reversed"):
+                v = ""
+            elif k == "datetime":
+                if not re.match(r"^[\dT:.+\-Z ]{1,40}$", v):
+                    continue
+            elif k in ("title", "alt"):
+                v = one_line(v, 300)
+            out.append((k, v))
+        return out
+
+    # -- balises
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in VOID:
+            self.handle_endtag(tag)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if self.skip:
+            if tag == self.skip[0]:
+                self.skip[1] += 1
+            return
+        if tag == "form":
+            self.stats["forms"] += 1
+        if tag in DROP_CONTENT:
+            self.count_drop(tag)
+            self.skip = [tag, 1]
+            return
+        if tag in DROP_VOID:
+            self.count_drop(tag)
+            if tag == "image":
+                self.stats["remote_images"] += 1
+            return
+        if tag in BLOCK:
+            self.text.append("\n")
+        if tag not in ALLOWED_TAGS:
+            return
+        clean = self.filter_attrs(tag, attrs)
+        if tag == "img":
+            self.start_img(dict((k.lower(), v or "") for k, v in attrs), clean)
+            return
+        if tag == "a":
+            self.start_link(dict((k.lower(), v or "") for k, v in attrs), clean)
+            return
+        self.emit(f"<{tag}{self.attr_html(clean)}>")
+        if tag not in VOID:
+            self.stack.append(tag)
+
+    def start_img(self, raw, clean):
+        src = raw.get("src", "").strip()
+        uri = None
+        if src.lower().startswith("cid:"):
+            data = self.cids.get(unquote(src[4:]).strip("<>").lower())
+            if data and len(data) <= self.img_budget:
+                uri = data
+        elif src.lower().startswith("data:"):
+            m = re.match(r"data:(image/[a-z]+);base64,([A-Za-z0-9+/=\s]+)$", src, re.I)
+            if m and len(m.group(2)) <= MAX_IMG * 4 // 3 + 8:
+                try:
+                    uri = image_data_uri(m.group(1), base64.b64decode(m.group(2)))
+                except (binascii.Error, ValueError):
+                    uri = None
+        elif re.match(r"(https?:)?//", src, re.I):
+            w, h = raw.get("width", "").strip(), raw.get("height", "").strip()
+            if w in ("0", "1", "2", "0px", "1px", "2px") or h in ("0", "1", "2", "0px", "1px", "2px"):
+                self.stats["trackers"] += 1
+                return
+            self.stats["remote_images"] += 1
+            alt = one_line(raw.get("alt", ""), 80)
+            self.emit('<span class="bmp-img" title="Image distante non chargée">'
+                      + html.escape(f"[image{' : ' + alt if alt else ''}]") + "</span>")
+            return
+        if not uri:
+            return
+        self.img_budget -= len(uri)
+        self.stats["inline_images"] += 1
+        self.emit(f'<img src="{html.escape(uri, quote=True)}"{self.attr_html(clean)}>')
+
+    def start_link(self, raw, clean):
+        href = raw.get("href")
+        info = analyse_url(href, "") if href else None
+        if info and info["kind"] == "blocked":
+            self.stats["blocked_links"] += 1
+        if info and len(self.links) < MAX_LINKS:
+            info["n"] = len(self.links) + 1
+            self.links.append(info)
+            self.link_stack.append([len(self.links) - 1, []])
+            n = info["n"]
+            if info["kind"] == "blocked":
+                extra = [("class", "bmpx"), ("title", "Lien neutralisé : " + info["reason"])]
+            else:
+                target = info["url"] if len(info["url"]) <= 300 else info["url"][:300] + "…"
+                extra = [("class", "bmpl"), ("tabindex", "0"), ("title", target),
+                         ("data-n", str(n)), ("data-h", info.get("domain") or info.get("host") or "")]
+            self.emit(f"<a{self.attr_html(extra + [a for a in clean if a[0] not in ('title',)])}>")
+        else:
+            self.link_stack.append([None, []])
+            self.emit(f"<a{self.attr_html(clean)}>")
+        self.stack.append("a")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.skip:
+            if tag == self.skip[0]:
+                self.skip[1] -= 1
+                if self.skip[1] <= 0:
+                    self.skip = None
+            return
+        if tag in BLOCK:
+            self.text.append("\n")
+        if tag not in ALLOWED_TAGS or tag in VOID or tag not in self.stack:
+            return
+        while self.stack:
+            t = self.stack.pop()
+            self.close_tag(t)
+            if t == tag:
+                break
+
+    def close_tag(self, tag):
+        self.emit(f"</{tag}>")
+        if tag == "a" and self.link_stack:
+            idx, parts = self.link_stack.pop()
+            if idx is not None:
+                info = self.links[idx]
+                text = one_line("".join(parts), 200)
+                if info["kind"] == "web":
+                    fresh = analyse_url(info["url"], text)
+                    fresh["n"] = info["n"]
+                    self.links[idx] = info = fresh
+                else:
+                    info["text"] = text
+                if info["kind"] != "blocked":
+                    bad = " bad" if info.get("warnings") else ""
+                    self.emit(f'<sup class="bmpn{bad}">[{info["n"]}]</sup>')
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        self.text.append(data)
+        for item in self.link_stack:
+            item[1].append(data)
+        self.emit(html.escape(data, quote=False))
+
+    def handle_comment(self, data):
+        pass
+
+    def handle_decl(self, decl):
+        pass
+
+    def handle_pi(self, data):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+    def finish(self):
+        self.close_all()
+        text = "".join(self.text)
+        text = "\n".join(re.sub(r"[ \t\u00a0]+", " ", ln).strip() for ln in text.split("\n"))
+        return "".join(self.out).strip(), clean_text(text)
+
+    def close_all(self):
+        while self.stack:
+            self.close_tag(self.stack.pop())
+
+
+def sanitize_html(source, cid_images=None):
+    """HTML nettoyé + texte + liens + statistiques. Ne lève jamais : au pire, HTML vide."""
+    s = Sanitizer(cid_images or {})
+    try:
+        s.feed(source or "")
+        s.close()
+    except Exception:
+        s.stats["parse_error"] = 1
+    out, text = s.finish()
+    return {"html": out, "text": text, "links": s.links, "stats": s.stats, "truncated": s.truncated}
+
+
+# ---------------------------------------------------------------------------- pièces jointes
+
+EXEC_EXT = {
+    "exe", "scr", "com", "pif", "bat", "cmd", "msi", "msix", "msixbundle", "appx", "appxbundle", "msp", "mst",
+    "js", "jse", "vbs", "vbe", "wsf", "wsh", "wsc", "ws", "hta", "ps1", "ps1xml", "ps2", "psm1", "psd1", "psc1",
+    "jar", "lnk", "url", "scf", "reg", "cpl", "inf", "ins", "isp", "chm", "msc", "gadget", "application",
+    "appref-ms", "library-ms", "settingcontent-ms", "xll", "xla", "iqy", "slk", "sh", "command", "app", "apk",
+    "dll", "sys", "drv", "ocx", "vb", "vbscript", "py", "pyw", "msh", "website",
+}
+WEB_EXT = {"html", "htm", "shtml", "xhtml", "mht", "mhtml", "svg", "svgz", "xht", "hta"}
+MACRO_EXT = {"docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "ppsm", "ppam", "sldm"}
+LEGACY_OFFICE = {"doc", "dot", "xls", "xlt", "ppt", "pps", "pot", "rtf", "wbk", "pub"}
+ARCHIVE_EXT = {"zip", "rar", "7z", "gz", "tgz", "tar", "bz2", "xz", "cab", "ace", "arj", "lzh", "lha",
+               "zst", "z", "uue", "xxe", "zipx"}
+DISK_EXT = {"iso", "img", "vhd", "vhdx", "dmg", "udf"}
+SAFE_LOOKING = {"pdf", "jpg", "jpeg", "png", "gif", "webp", "txt", "doc", "docx", "xls", "xlsx", "csv", "odt",
+                "ods", "mp3", "mp4", "heic"}
+
+
+def sniff(data):
+    if data.startswith(b"MZ"):
+        return "exécutable Windows"
+    if data.startswith(b"\x7fELF"):
+        return "exécutable Linux"
+    if data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06"):
+        return "zip"
+    if data.startswith(b"Rar!"):
+        return "rar"
+    if data.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z"
+    if data.startswith(b"%PDF"):
+        return "pdf"
+    if data.startswith(b"\xd0\xcf\x11\xe0"):
+        return "ole"
+    head = data[:1024].lower()
+    if re.search(rb"<(!doctype html|html|script|svg|form|iframe)\b", head):
+        return "html"
+    return ""
+
+
+def ext_of(name):
+    base = name.lower().rstrip(". ")
+    return base.rsplit(".", 1)[-1] if "." in base else ""
+
+
+def name_alerts(name, nested=False):
+    """Alertes déduites du seul nom de fichier."""
+    alerts = []
+    ext = ext_of(name)
+    where = "dans l’archive : " if nested else ""
+    if ext in EXEC_EXT:
+        alerts.append(("danger", f"{where}programme ou script (.{ext}) : ne l’ouvrez pas."))
+    elif ext in WEB_EXT:
+        alerts.append(("danger", f"{where}page web (.{ext}) : technique courante pour afficher un faux "
+                                 "formulaire de connexion."))
+    elif ext in MACRO_EXT:
+        alerts.append(("danger", f"{where}document Office avec macros (.{ext})."))
+    elif ext in DISK_EXT:
+        alerts.append(("danger", f"{where}image disque (.{ext}) : sert souvent à cacher un programme."))
+    elif ext in LEGACY_OFFICE:
+        alerts.append(("warn", f"{where}ancien format Office (.{ext}) : peut contenir des macros."))
+    parts = name.lower().split(".")
+    if len(parts) >= 3 and parts[-2] in SAFE_LOOKING and ext in (EXEC_EXT | WEB_EXT | ARCHIVE_EXT):
+        alerts.append(("danger", f"{where}double extension (.{parts[-2]}.{ext}) pour paraître inoffensif."))
+    if re.search(r"\s{5,}", name):
+        alerts.append(("warn", f"{where}nom rempli d’espaces pour masquer l’extension."))
+    return alerts
+
+
+def zip_alerts(data):
+    alerts = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = z.infolist()[:2000]
+            if any(i.flag_bits & 0x1 for i in infos):
+                alerts.append(("danger", "Archive chiffrée par mot de passe : l’antivirus ne peut pas "
+                                         "l’analyser, technique courante pour cacher un logiciel malveillant."))
+            names = [i.filename for i in infos]
+            if any(n.lower().endswith("vbaproject.bin") for n in names):
+                alerts.append(("danger", "Document Office contenant des macros (vbaProject.bin)."))
+            seen = set()
+            for n in names:
+                for lvl, txt in name_alerts(n.rsplit("/", 1)[-1], nested=True):
+                    if txt not in seen and len(seen) < 6:
+                        seen.add(txt)
+                        alerts.append((lvl, txt.replace("dans l’archive : ", f"dans l’archive ({one_line(n, 80)}) : ")))
+                if ext_of(n) in ARCHIVE_EXT and "nested" not in seen:
+                    seen.add("nested")
+                    alerts.append(("warn", "Archive dans l’archive."))
+    except Exception:
+        alerts.append(("warn", "Archive illisible ou corrompue."))
+    return alerts
+
+
+def attachment_info(part, name, data):
+    raw_name = name or ""
+    alerts = []
+    if BIDI.search(raw_name):
+        alerts.append(("danger", "Le nom contient un caractère d’inversion d’écriture qui masque la vraie "
+                                 "extension."))
+    name = one_line(BIDI.sub("", raw_name), 200) or "(sans nom)"
+    ctype = part.get_content_type()
+    ext = ext_of(name)
+    alerts += name_alerts(name)
+    kind = sniff(data)
+    if kind in ("exécutable Windows", "exécutable Linux") and ext not in EXEC_EXT:
+        alerts.append(("danger", f"Le contenu est un {kind}, pas un .{ext or 'fichier ordinaire'}."))
+    elif kind == "html" and ext not in WEB_EXT and ctype != "text/html":
+        alerts.append(("danger", "Le contenu est une page web, malgré son nom."))
+    if kind == "zip":
+        alerts += zip_alerts(data)
+    elif ext in ARCHIVE_EXT or kind in ("rar", "7z"):
+        alerts.append(("warn", "Archive : son contenu n’a pas été analysé."))
+    if kind == "pdf":
+        head = data[:2 * 1024 * 1024]
+        if re.search(rb"/(JavaScript|JS|Launch)\b", head):
+            alerts.append(("danger", "PDF contenant du JavaScript ou une commande de lancement."))
+        if b"/EmbeddedFile" in head:
+            alerts.append(("warn", "PDF contenant un fichier caché."))
+        if b"/URI" in head and b"/OpenAction" in head:
+            alerts.append(("warn", "PDF qui ouvre un lien automatiquement."))
+    if ctype == "message/rfc822":
+        alerts.append(("info", "Message joint (transféré)."))
+    level = "danger" if any(a[0] == "danger" for a in alerts) else ("warn" if any(a[0] == "warn" for a in alerts)
+                                                                    else "ok")
+    out, seen = [], set()
+    for lvl, txt in alerts:
+        if txt not in seen:
+            seen.add(txt)
+            out.append({"level": lvl, "text": txt})
+    return {"name": name, "type": ctype, "size": len(data), "level": level, "alerts": out}
+
+
+# ---------------------------------------------------------------------------- en-têtes et authentification
+
+SPF = {"R_SPF_ALLOW": "pass", "R_SPF_FAIL": "fail", "R_SPF_SOFTFAIL": "softfail", "R_SPF_NEUTRAL": "neutral",
+       "R_SPF_NA": "none", "R_SPF_DNSFAIL": "error", "R_SPF_PERMFAIL": "error"}
+DKIM = {"R_DKIM_ALLOW": "pass", "R_DKIM_REJECT": "fail", "R_DKIM_TEMPFAIL": "error", "R_DKIM_PERMFAIL": "error",
+        "R_DKIM_NA": "none"}
+DMARC = {"DMARC_POLICY_ALLOW": "pass", "DMARC_POLICY_ALLOW_WITH_FAILURES": "pass", "DMARC_POLICY_REJECT": "fail",
+         "DMARC_POLICY_QUARANTINE": "fail", "DMARC_POLICY_SOFTFAIL": "softfail", "DMARC_NA": "none",
+         "DMARC_DNSFAIL": "error", "DMARC_BAD_POLICY": "error"}
+SYMBOL_FR = {
+    "MARQUE_USURPEE": "nom affiché d’une marque, envoyé depuis un autre domaine",
+    "FR_DEPUIS_TLD_ETRANGER": "texte en français envoyé depuis un domaine étranger",
+    "FROM_TLD_DOUTEUSE": "extension de domaine souvent utilisée pour le spam",
+    "NOM_SOULIGNE_ETRANGER": "nom affiché suspect depuis un domaine étranger",
+    "BAYES_SPAM": "ressemble aux spams déjà appris",
+    "PHISHING": "lien dont le texte et la cible diffèrent",
+    "PHISHED_OPENPHISH": "lien d’hameçonnage connu (OpenPhish)",
+    "PHISHED_PHISHTANK": "lien d’hameçonnage connu (PhishTank)",
+    "DMARC_POLICY_REJECT": "DMARC en échec (politique « rejeter »)",
+    "DMARC_POLICY_QUARANTINE": "DMARC en échec (politique « quarantaine »)",
+    "R_SPF_FAIL": "SPF en échec",
+    "R_SPF_SOFTFAIL": "SPF en échec léger",
+    "R_DKIM_REJECT": "signature DKIM invalide",
+    "FORGED_SENDER": "expéditeur d’enveloppe et en-tête From différents",
+    "MISSING_MID": "pas de Message-ID",
+    "MISSING_DATE": "pas de date",
+    "RBL_SPAMHAUS_SBL": "IP listée par Spamhaus",
+    "RBL_SPAMHAUS_XBL": "IP de machine infectée (Spamhaus)",
+    "RBL_MAILSPIKE_BAD": "IP de mauvaise réputation (Mailspike)",
+    "URIBL_BLACK": "lien vers un domaine listé (URIBL)",
+    "DBL_SPAM": "lien vers un domaine de spam (Spamhaus DBL)",
+    "DBL_PHISH": "lien vers un domaine d’hameçonnage (Spamhaus DBL)",
+    "SURBL_MULTI": "lien vers un domaine listé (SURBL)",
+    "HFILTER_HOSTNAME_UNKNOWN": "serveur d’envoi sans nom",
+    "RDNS_NONE": "serveur d’envoi sans DNS inverse",
+    "FREEMAIL_REPLYTO": "réponses détournées vers une messagerie gratuite",
+    "REPLYTO_DOM_NEQ_FROM_DOM": "adresse de réponse sur un autre domaine",
+    "SUSPICIOUS_RECIPS": "destinataires suspects",
+    "MIME_BAD_EXTENSION": "pièce jointe à l’extension dangereuse",
+    "MIME_DOUBLE_BAD_EXTENSION": "pièce jointe à double extension",
+    "MIME_ARCHIVE_IN_ARCHIVE": "archive dans une archive",
+    "ENCRYPTED_PGP": "message chiffré",
+    "HTML_SHORT_LINK_IMG_1": "presque uniquement une image avec lien",
+    "R_SUSPICIOUS_URL": "lien suspect",
+    "FROM_NAME_HAS_TITLE": "nom affiché avec un titre",
+    "SPOOF_DISPLAY_NAME": "nom affiché contenant une autre adresse",
+    "GREYLIST": "retardé par la liste grise",
+    "ABUSE_SURBL": "lien vers un domaine d’abus connu",
+}
+
+
+def hval(msg, name):
+    try:
+        v = msg.get(name)
+    except Exception:
+        return ""
+    return one_line(v, 500) if v is not None else ""
+
+
+def rspamd(msg):
+    try:
+        values = msg.get_all("X-Spamd-Result") or []
+    except Exception:
+        values = []
+    if not values:
+        return None, None, set(), []
+    first = re.sub(r"\s+", " ", str(values[0]))
+    m = re.search(r"\[\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)\s*\]", first)
+    score = float(m.group(1)) if m else None
+    threshold = float(m.group(2)) if m else None
+    syms = []
+    for name, weight in re.findall(r"\b([A-Z][A-Z0-9_]{2,})\((-?[\d.]+)\)", first):
+        try:
+            syms.append((name, float(weight)))
+        except ValueError:
+            continue
+    names = {n for n, _ in syms}
+    top = sorted((s for s in syms if s[1] >= 0.5), key=lambda s: -s[1])[:8]
+    return score, threshold, names, [{"name": n, "weight": w, "text": SYMBOL_FR.get(n, "")} for n, w in top]
+
+
+def auth_of(names, table):
+    for sym, val in table.items():
+        if sym in names:
+            return val
+    return "unknown"
+
+
+def addr_domain(a):
+    return a.rsplit("@", 1)[-1].lower() if "@" in a else ""
+
+
+# ---------------------------------------------------------------------------- aperçu complet
+
+
+def build_preview(raw, headers_only=False):
+    """Aperçu complet (dict JSON) d'un message brut. Ne suit aucun lien, ne charge rien."""
+    msg = BytesParser(policy=policy.default).parsebytes(raw, headersonly=headers_only)
+    from_raw = hval(msg, "From")
+    name, addr = parseaddr(from_raw)
+    name, addr = one_line(name, 200), one_line(addr, 254).lower()
+    reply = [a.lower() for _, a in getaddresses([hval(msg, "Reply-To")]) if a][:3]
+    rpath = one_line(hval(msg, "Return-Path").strip("<>"), 254).lower()
+    score, threshold, names, top = rspamd(msg)
+    auth = {"spf": auth_of(names, SPF), "dkim": auth_of(names, DKIM), "dmarc": auth_of(names, DMARC)}
+    warnings = []
+    if name:
+        inner = re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", name)
+        if any(x.lower() != addr for x in inner):
+            warnings.append({"level": "danger", "text": f"Le nom affiché contient l’adresse « {inner[0]} », "
+                                                        f"mais le message vient de {addr or 'une autre adresse'}."})
+    if reply and addr and any(addr_domain(r) != addr_domain(addr) for r in reply):
+        warnings.append({"level": "warn", "text": f"Une réponse partirait vers {', '.join(reply)}, pas vers "
+                                                  f"l’expéditeur affiché."})
+    if auth["dmarc"] == "fail":
+        warnings.append({"level": "danger", "text": "DMARC en échec : le domaine de l’expéditeur ne reconnaît pas "
+                                                    "ce message (usurpation probable)."})
+    elif auth["dmarc"] == "softfail":
+        warnings.append({"level": "warn", "text": "DMARC en échec : le message n’est pas aligné sur le domaine de "
+                                                  "l’expéditeur (qui ne demande pas de le rejeter)."})
+    elif auth["spf"] == "fail" and auth["dkim"] != "pass":
+        warnings.append({"level": "warn", "text": "SPF en échec et aucune signature DKIM valide."})
+
+    data = {
+        "v": 1,
+        "headers": {
+            "from_name": name, "from_addr": addr, "from_domain": addr_domain(addr),
+            "reply_to": reply, "return_path": rpath, "to": hval(msg, "To")[:300], "cc": hval(msg, "Cc")[:300],
+            "date": hval(msg, "Date")[:80], "subject": hval(msg, "Subject")[:300],
+            "message_id": hval(msg, "Message-ID")[:300],
+        },
+        "auth": auth, "spam": {"score": score, "threshold": threshold, "symbols": top},
+        "text": "", "text_source": "none", "html": None, "html_truncated": False, "text_truncated": False,
+        "links": [], "attachments": [], "blocked": {}, "warnings": warnings, "snippet": "",
+        "headers_only": headers_only, "encrypted": False,
+    }
+    if headers_only:
+        data["warnings"].append({"level": "info", "text": "Message trop volumineux : seuls les en-têtes sont "
+                                                          "analysés."})
+        return data
+
+    ctype = msg.get_content_type()
+    if ctype in ("multipart/encrypted", "application/pkcs7-mime", "application/x-pkcs7-mime"):
+        data["encrypted"] = True
+    body_plain = body_html = None
+    try:
+        body_plain = msg.get_body(preferencelist=("plain",))
+        body_html = msg.get_body(preferencelist=("html",))
+    except Exception:
+        pass
+    if body_plain is not None and body_plain.get_content_type() != "text/plain":
+        body_plain = None
+    if body_html is not None and body_html.get_content_type() != "text/html":
+        body_html = None
+
+    # images intégrées (cid:) utilisables par le HTML
+    cids, used_cids = {}, set()
+    parts = []
+    for i, part in enumerate(msg.walk()):
+        if i > MAX_PARTS:
+            break
+        if part.get_content_type() == "message/rfc822":
+            parts.append(part)  # listé comme « message joint » ; walk() descend aussi dedans
+            continue
+        if part.is_multipart():
+            continue
+        parts.append(part)
+        cid = str(part.get("Content-ID", "") or "").strip().strip("<>").lower()
+        if cid and part.get_content_maintype() == "image":
+            try:
+                uri = image_data_uri(part.get_content_type(), part.get_payload(decode=True) or b"")
+            except Exception:
+                uri = None
+            if uri:
+                cids[cid] = uri
+
+    if body_html is not None:
+        source = part_text(body_html)
+        res = sanitize_html(source, cids)
+        data["html"] = res["html"]
+        data["html_truncated"] = res["truncated"]
+        data["blocked"] = res["stats"]
+        data["links"] = res["links"]
+        used_cids = {c for c in cids if ("cid:" + c) in source.lower() or ("cid:" + c.replace("@", "%40")) in source.lower()}
+        if body_plain is None:
+            data["text"], data["text_source"] = res["text"], "html"
+    if body_plain is not None:
+        txt = part_text(body_plain)
+        data["text_truncated"] = len(txt) > MAX_TEXT
+        data["text"], data["text_source"] = clean_text(txt), "plain"
+        if body_html is None:
+            seen = set()
+            for m in URL_IN_TEXT.finditer(data["text"]):
+                url = m.group(0).rstrip(".,;:!?")
+                if not url.lower().startswith("http"):
+                    url = "http://" + url
+                if url in seen or len(data["links"]) >= MAX_LINKS:
+                    continue
+                seen.add(url)
+                info = analyse_url(url, "")
+                if info:
+                    info["n"] = len(data["links"]) + 1
+                    data["links"].append(info)
+
+    for part in parts:
+        if part is body_plain or part is body_html:
+            continue
+        cid = str(part.get("Content-ID", "") or "").strip().strip("<>").lower()
+        if cid and cid in used_cids:
+            continue
+        try:
+            fname = part.get_filename()
+        except Exception:
+            fname = None
+        maintype = part.get_content_maintype()
+        if not fname and maintype == "text" and not part.get("Content-Disposition"):
+            continue  # texte alternatif secondaire, pas une pièce jointe
+        try:
+            if part.get_content_type() == "message/rfc822":
+                payload = part.get_payload()
+                payload = payload[0].as_bytes() if isinstance(payload, list) and payload else b""
+            else:
+                payload = part.get_payload(decode=True) or b""
+        except Exception:
+            payload = b""
+        if len(data["attachments"]) < 50:
+            data["attachments"].append(attachment_info(part, fname or ("message joint"
+                                                                        if part.get_content_type() == "message/rfc822"
+                                                                        else ""), payload))
+
+    st = data["blocked"]
+    if st.get("remote_images") or st.get("trackers") or st.get("remote_css"):
+        data["warnings"].append({"level": "info", "text": "Images et ressources distantes non chargées."})
+    if st.get("forms"):
+        data["warnings"].append({"level": "warn", "text": "Formulaire retiré : un mail n’a pas à vous demander "
+                                                          "de saisir quoi que ce soit."})
+    bad_links = [ln for ln in data["links"] if ln.get("mismatch")]
+    if bad_links:
+        data["warnings"].append({"level": "danger", "text": f"{len(bad_links)} lien(s) dont le texte affiché ne "
+                                                            "correspond pas à la vraie destination."})
+    if any(a["level"] == "danger" for a in data["attachments"]):
+        data["warnings"].append({"level": "danger", "text": "Pièce jointe dangereuse : ne l’ouvrez pas."})
+    if data["encrypted"]:
+        data["warnings"].append({"level": "info", "text": "Message chiffré : contenu illisible sans la clé."})
+    data["warnings"].sort(key=lambda w: {"danger": 0, "warn": 1, "info": 2}.get(w["level"], 3))
+    data["snippet"] = snippet_of(data["text"])
+    return data
+
+
+# ---------------------------------------------------------------------------- Maildir
+
+BOX_RE = re.compile(r"^[a-z0-9._+-]{1,64}@[a-z0-9.-]{1,253}$")
+
+
+def quarantine_dirs(mailbox):
+    if not BOX_RE.match(mailbox or "") or ".." in mailbox:
+        return []
+    local, domain = mailbox.split("@", 1)
+    root = MAILDIR.replace("%d", domain).replace("%n", local).replace("%u", mailbox)
+    base = os.path.realpath(os.path.join(root, "." + QUARANTINE))
+    if not base.startswith(os.path.realpath(root) + os.sep):
+        return []
+    return [os.path.join(base, "cur"), os.path.join(base, "new")]
+
+
+def read_head(path, limit=256 * 1024):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        head = bytearray()
+        while len(head) < limit:
+            line = f.readline()
+            if not line or line in (b"\r\n", b"\n"):
+                break
+            head += line
+    return bytes(head)
+
+
+_head_cache = {}
+
+
+def header_ids(path):
+    """(Message-ID, From, Subject) d'un fichier, avec cache sur (chemin, taille, mtime)."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    key = (path, st.st_size, st.st_mtime_ns)
+    if key in _head_cache:
+        return _head_cache[key]
+    try:
+        h = BytesParser(policy=policy.compat32).parsebytes(read_head(path), headersonly=True)
+        mid = re.sub(r"\s+", "", str(h.get("Message-ID", "") or ""))
+        def dec(v):
+            try:
+                return str(make_header(decode_header(str(v or "")))).strip()
+            except Exception:
+                return str(v or "").strip()
+        sender = parseaddr(dec(h.get("From", "")))[1].strip().lower()
+        val = (mid, sender, dec(h.get("Subject", ""))[:300])
+    except Exception:
+        val = None
+    if len(_head_cache) > 5000:
+        _head_cache.clear()
+    _head_cache[key] = val
+    return val
+
+
+def find_message(mailbox, msgid, sender="", subject=""):
+    """Chemin du message dans la quarantaine : par Message-ID, à défaut par expéditeur + objet."""
+    want = re.sub(r"\s+", "", msgid or "")
+    fallback = None
+    for d in quarantine_dirs(mailbox):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith("."):
+                continue
+            p = os.path.join(d, n)
+            ids = header_ids(p)
+            if not ids:
+                continue
+            if want and ids[0] == want:
+                return p
+            if not want and sender and ids[1] == sender and ids[2] == (subject or ""):
+                fallback = p
+    return fallback
+
+
+def preview_file(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size > MAX_RAW:
+            return build_preview(read_head(path) + b"\n", headers_only=True)
+        return build_preview(f.read())
+
+
+# ---------------------------------------------------------------------------- base et boucle
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS previews(msg_id INTEGER PRIMARY KEY, mailbox TEXT, state TEXT,
+requested_at TEXT, done_at TEXT, snippet TEXT, data TEXT, error TEXT)"""
+
+
+class Timeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise Timeout()
+
+
+def db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=10000")
+    return c
+
+
+def protected_boxes(c):
+    if PROTECTED is not None:
+        return set(PROTECTED)
+    r = c.execute("SELECT v FROM settings WHERE k='protected'").fetchone()
+    return {x.strip().lower() for x in (r["v"] if r else "").split(",") if x.strip()}
+
+
+def make_preview(c, msg_id):
+    """(state, snippet, data|None, error) pour un message de la table messages."""
+    row = c.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone()
+    if not row or row["status"] != "quarantined":
+        return "gone", "", None, "message plus en quarantaine"
+    if row["mailbox"] not in protected_boxes(c):
+        return "error", "", None, "boîte non protégée"
+    path = find_message(row["mailbox"], row["msgid"], row["sender"], row["subject"])
+    if not path:
+        return "missing", "", None, "introuvable dans le dossier de quarantaine"
+    old = signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(PARSE_TIMEOUT)
+    try:
+        data = preview_file(path)
+    except Timeout:
+        return "error", "", None, "analyse trop longue"
+    except Exception as e:
+        log(f"aperçu #{msg_id} : {traceback.format_exc()}")
+        return "error", "", None, f"message illisible ({type(e).__name__})"
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    return "ready", data["snippet"], data, ""
+
+
+def process_pending(c):
+    rows = c.execute("SELECT msg_id FROM previews WHERE state='pending' ORDER BY requested_at LIMIT 5").fetchall()
+    for r in rows:
+        state, snip, data, err = make_preview(c, r["msg_id"])
+        c.execute("UPDATE previews SET state=?, snippet=COALESCE(NULLIF(?, ''), snippet), data=?, error=?, "
+                  "done_at=datetime('now') WHERE msg_id=?",
+                  (state, snip, json.dumps(data, ensure_ascii=False) if data else None, err, r["msg_id"]))
+        c.commit()
+        log(f"aperçu #{r['msg_id']} -> {state}{' (' + err + ')' if err else ''}")
+
+
+def backfill(c, limit=10):
+    """Extraits de la liste : messages retenus récents qui n'en ont pas encore."""
+    rows = c.execute("SELECT m.id, m.mailbox FROM messages m LEFT JOIN previews p ON p.msg_id = m.id "
+                     "WHERE m.status='quarantined' AND p.msg_id IS NULL AND m.ts > datetime('now', ?) "
+                     "ORDER BY m.id DESC LIMIT ?", (f"-{BACKFILL_DAYS} days", limit)).fetchall()
+    for r in rows:
+        state, snip, _, err = make_preview(c, r["id"])
+        state = "snippet" if state == "ready" else state
+        c.execute("INSERT INTO previews(msg_id, mailbox, state, done_at, snippet, error) "
+                  "VALUES (?,?,?,datetime('now'),?,?) ON CONFLICT(msg_id) DO NOTHING",
+                  (r["id"], r["mailbox"], state, snip, err))
+        c.commit()
+
+
+def purge(c):
+    c.execute("UPDATE previews SET data=NULL, state='snippet' WHERE state='ready' "
+              f"AND done_at < datetime('now','-{KEEP_FULL_HOURS} hours')")
+    c.execute("DELETE FROM previews WHERE msg_id NOT IN (SELECT id FROM messages WHERE status='quarantined')")
+    c.commit()
+
+
+def serve(once=False):
+    load_config()
+    c = db()
+    c.execute(SCHEMA)
+    c.commit()
+    c.close()
+    log(f"démarrage (base {DB}, Maildir {MAILDIR}, dossier {QUARANTINE})")
+    last_bg = 0.0
+    while True:
+        try:
+            c = db()
+            process_pending(c)
+            if once or time.time() - last_bg > 15:
+                backfill(c)
+                purge(c)
+                last_bg = time.time()
+            c.close()
+        except Exception:
+            log("boucle : " + traceback.format_exc())
+        if once:
+            return
+        time.sleep(0.5)
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--file"] and len(args) == 2:
+        load_config()
+        with open(args[1], "rb") as f:
+            raw = f.read()
+        print(json.dumps(build_preview(raw[:MAX_RAW]), ensure_ascii=False, indent=1))
+        return
+    serve(once=args[:1] == ["--once"])
+
+
+if __name__ == "__main__":
+    main()

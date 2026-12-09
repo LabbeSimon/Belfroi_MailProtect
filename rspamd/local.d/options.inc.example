@@ -1,0 +1,3 @@
+# Facultatif : un résolveur DNS récursif local (unbound…) est fortement conseillé.
+# Les listes DNSBL/URIBL publiques refusent les requêtes passant par les grands résolveurs publics.
+dns { nameserver = ["127.0.0.1:53"]; timeout = 2s; retransmits = 2; }

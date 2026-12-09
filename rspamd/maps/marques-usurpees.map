@@ -1,0 +1,21 @@
+# Marques souvent usurpées dans le nom d affichage (expression régulière, insensible à la casse)
+/l[i1l]d[l1i]/i
+/silver ?crest/i
+/parkside/i
+/carrefour/i
+/leclerc/i
+/amazon/i
+/chronopost|colissimo|la ?poste|dhl|ups|fedex|mondial ?relay/i
+/ameli|caf\b|impots|antai|france ?travail/i
+/netflix|disney|canal\+/i
+/leroy.?mer[l1i][i1l]n/i
+/\bionos\b|1\s?&\s?1|1und1/i
+/microsoft|outlook|office ?365|windows/i
+/apple|icloud|itunes/i
+/paypal|pay pal/i
+/cr[ée]dit agricole|bnp|soci[ée]t[ée] g[ée]n[ée]rale|caisse d.?[ée]pargne|boursorama|fortuneo|banque populaire|lcl\b|la banque postale|qonto|shine/i
+/\borange\b|\bsfr\b|free ?mobile|bouygues/i
+/\bedf\b|engie|totalenergies/i
+/urssaf|ants\b|crit.?air|service.?public/i
+/vinted|leboncoin|docusign|wetransfer|dropbox/i
+/google|gmail|youtube/i

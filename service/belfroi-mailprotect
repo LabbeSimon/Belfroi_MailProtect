@@ -1,0 +1,409 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+belfroi-mailprotect — service de fond de Belfroi Mail Protect (root, systemd).
+
+Le site (www) et le vérificateur de livraison (vmail) n'écrivent que dans la base.
+Ce service fait tout ce qui touche aux boîtes ou part sur Internet :
+  - vérifie que https://<public_host> répond (sinon les boîtes restent en observation) ;
+  - envoie les défis aux expéditeurs inconnus (plafonné, jamais aux automates) ;
+  - exécute les actions du tableau de bord (délivrer, autoriser, bloquer) ;
+  - délivre les messages d'un expéditeur qui a réussi son défi ;
+  - apprend les correspondants depuis le dossier Envoyés ;
+  - envoie le récapitulatif quotidien au titulaire de la boîte.
+
+Jamais de suppression : « délivrer » = doveadm move Quarantaine -> INBOX, ciblé par Message-ID.
+Configuration : /etc/belfroi-mail-protect/config.json (ou variable BMP_CONFIG), relue à chaque
+modification sans redémarrage.
+Journal : log_file de la configuration (défaut /var/log/belfroi-mailprotect.log).
+"""
+import datetime
+import html
+import json
+import os
+import re
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import traceback
+import urllib.request
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, getaddresses, make_msgid
+
+CONFIG = os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json")
+FROM_NAME = "Belfroi Mail Protect"
+
+# Valeurs reprises de la configuration par load_config()
+DB = "/var/lib/belfroi-mail-protect/bmp.db"
+LOG = "/var/log/belfroi-mailprotect.log"
+SITE = "https://protect.example.org"
+FROM_ADDR = "no-reply@example.org"  # récapitulatifs (les défis partent de la boîte contactée)
+SENDMAIL = "/usr/sbin/sendmail"
+QUARANTINE = "Quarantaine"
+SENT = "Sent"
+CHALLENGES_PER_HOUR = 20          # sobre : une IP qui envoie trop de défis perd sa réputation
+CHALLENGE_DAYS = 14               # validité d'un lien de défi
+DIGEST_HOUR = 9                   # heure locale du serveur
+PROMO_URL = ""
+SKIP_FOLDERS = {"Junk", "Trash", QUARANTINE}
+PROTECTED = []
+_cfg_mtime = None
+
+
+def load_config(force=False):
+    """(Re)lit config.json si elle a changé. Une configuration illisible garde la précédente."""
+    global DB, LOG, SITE, FROM_ADDR, SENDMAIL, QUARANTINE, SENT, CHALLENGES_PER_HOUR, CHALLENGE_DAYS
+    global DIGEST_HOUR, PROMO_URL, SKIP_FOLDERS, PROTECTED, _cfg_mtime
+    mtime = os.stat(CONFIG).st_mtime
+    if not force and mtime == _cfg_mtime:
+        return
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not cfg.get("public_host") or not cfg.get("from_address"):
+            raise ValueError("public_host et from_address sont obligatoires")
+    except Exception as e:
+        if _cfg_mtime is None:
+            raise
+        _cfg_mtime = mtime  # une seule ligne de journal par version fautive
+        log(f"configuration illisible, l'ancienne est gardée : {e}")
+        return
+    folders = cfg.get("folders") or {}
+    DB = cfg.get("database") or DB
+    LOG = cfg.get("log_file") or LOG
+    SITE = "https://" + str(cfg["public_host"]).strip().strip("/")
+    FROM_ADDR = cfg["from_address"]
+    SENDMAIL = cfg.get("sendmail") or SENDMAIL
+    QUARANTINE = folders.get("quarantine") or "Quarantaine"
+    SENT = folders.get("sent") or "Sent"
+    CHALLENGES_PER_HOUR = int(cfg.get("challenges_per_hour", 20))
+    CHALLENGE_DAYS = int(cfg.get("challenge_valid_days", 14))
+    DIGEST_HOUR = int(cfg.get("digest_hour", 9))
+    PROMO_URL = str(cfg.get("promo_url") or (SITE + "/?ref=defi" if cfg.get("landing_page") else ""))
+    SKIP_FOLDERS = {folders.get("junk") or "Junk", folders.get("trash") or "Trash", QUARANTINE}
+    PROTECTED = [x.strip().lower() for x in cfg.get("protected_mailboxes", []) if x and x.strip()]
+    _cfg_mtime = mtime
+    log(f"configuration chargée : {len(PROTECTED)} boîte(s) protégée(s)")
+
+
+def log(msg):
+    line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n"
+    try:
+        with open(LOG, "a") as f:
+            f.write(line)
+    except Exception:
+        sys.stderr.write(line)
+
+
+def db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=10000")
+    return c
+
+
+def setting(c, k, default=""):
+    r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+
+def set_setting(c, k, v):
+    c.execute("INSERT INTO settings(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+    c.commit()
+
+
+def protected(c):
+    return list(PROTECTED)
+
+
+def doveadm(*args, timeout=60):
+    p = subprocess.run(["doveadm", *args], capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def norm(addr):
+    return (addr or "").strip().strip("<>").lower()
+
+
+def allow_sender(c, box, addr, source):
+    addr = norm(addr)
+    if "@" not in addr or addr == box:
+        return
+    c.execute("INSERT INTO senders(mailbox, addr, kind, source) VALUES (?,?,?,?) "
+              "ON CONFLICT(mailbox, addr) DO NOTHING", (box, addr, "allow", source))
+
+
+# ---------------------------------------------------------------- envoi de mail
+def send_mail(to_addr, subject, text, html_body, in_reply_to=None, sender=None, display=FROM_NAME):
+    sender = sender or FROM_ADDR
+    m = EmailMessage()
+    m["From"] = formataddr((display, sender))
+    m["To"] = to_addr
+    m["Subject"] = subject
+    m["Date"] = formatdate(localtime=True)
+    m["Message-ID"] = make_msgid(domain=sender.split("@")[1])
+    m["Auto-Submitted"] = "auto-replied"
+    m["X-Auto-Response-Suppress"] = "All"
+    if in_reply_to and re.match(r"^<[^<>\s]{3,250}>$", in_reply_to):
+        m["In-Reply-To"] = in_reply_to
+        m["References"] = in_reply_to
+    m.set_content(text)
+    m.add_alternative(html_body, subtype="html")
+    p = subprocess.run([SENDMAIL, "-i", "-f", sender, "--", to_addr],
+                       input=m.as_bytes(), capture_output=True, timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode(errors="replace")[:300])
+
+
+def layout(title, inner):
+    return f"""<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>{html.escape(title)}</title></head>
+<body style="margin:0;background:#f3f4f7;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#111">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:28px 12px">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#fff;border:1px solid #e3e5ea">
+<tr><td style="padding:22px 28px;border-bottom:3px solid #07297E;font-weight:700;font-size:15px;letter-spacing:.02em">
+<span style="color:#07297E">BELFROI</span> MAIL PROTECT</td></tr>
+<tr><td style="padding:26px 28px 8px;font-size:15px;line-height:1.6">{inner}</td></tr>
+</table></td></tr></table></body></html>"""
+
+
+def challenge_mail(ch):
+    name = (ch["sender_name"] or "").strip()
+    hello = f"Bonjour {name}," if name else "Bonjour,"
+    subj = (ch["subject"] or "").strip()
+    about = f" (« {subj[:120]} »)" if subj else ""
+    url = f"{SITE}/c/{ch['token']}"
+    promo = PROMO_URL
+    text = (f"{hello}\n\nVous avez écrit à {ch['mailbox']}{about}.\n"
+            "Cette boîte est protégée par Belfroi Mail Protect. Pour que votre message soit délivré, "
+            "confirmez simplement que vous êtes une personne :\n\n"
+            f"{url}\n\nC'est à faire une seule fois : vos prochains messages arriveront directement.\n"
+            f"Ce lien est valable {CHALLENGE_DAYS} jours.\n"
+            + ("\n—\nVous aussi, protégez votre boîte mail contre le spam et l'hameçonnage :\n"
+               f"{promo}\n" if promo else ""))
+    inner = f"""<p style="margin:0 0 14px">{html.escape(hello)}</p>
+<p style="margin:0 0 14px">Vous avez écrit à <strong>{html.escape(ch['mailbox'])}</strong>{html.escape(about)}.</p>
+<p style="margin:0 0 22px">Cette boîte est protégée par Belfroi Mail Protect. Pour que votre message soit délivré,
+confirmez simplement que vous êtes une personne.</p>
+<p style="margin:0 0 24px"><a href="{html.escape(url)}" style="display:inline-block;background:#07297E;color:#fff;
+text-decoration:none;font-weight:700;padding:13px 22px">Délivrer mon message</a></p>
+<p style="margin:0 0 6px;color:#555;font-size:13px">C'est à faire une seule fois : vos prochains messages arriveront directement.
+Ce lien est valable {CHALLENGE_DAYS} jours.</p>"""
+    if promo:
+        inner += f"""
+<p style="margin:26px 0 22px;padding:14px 16px;background:#f3f5fb;border-left:3px solid #8e0004;font-size:14px">
+<strong>Vous aussi, protégez votre boîte mail</strong> contre le spam et l'hameçonnage.<br>
+<a href="{html.escape(promo)}" style="color:#07297E;font-weight:700">Découvrir Belfroi Mail Protect →</a></p>"""
+    return (f"Votre message pour {ch['mailbox']} attend une confirmation", text,
+            layout("Confirmez votre message", inner))
+
+
+# ---------------------------------------------------------------- tâches
+def check_site(c):
+    ok = "0"
+    try:
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(SITE + "/health", timeout=8, context=ctx) as r:
+            ok = "1" if r.status == 200 and b"bmp-ok" in r.read(64) else "0"
+    except Exception:
+        ok = "0"
+    if setting(c, "https_ok") != ok:
+        log(f"site joignable={ok}")
+    set_setting(c, "https_ok", ok)
+    set_setting(c, "https_checked_at", int(time.time()))
+
+
+def send_challenges(c):
+    if setting(c, "https_ok") != "1":
+        return
+    sent_last_hour = c.execute(
+        "SELECT COUNT(*) FROM challenges WHERE sent_at > datetime('now','-1 hour')").fetchone()[0]
+    budget = CHALLENGES_PER_HOUR - sent_last_hour
+    rows = c.execute("SELECT * FROM challenges WHERE status='pending' ORDER BY id LIMIT ?",
+                     (max(budget, 0),)).fetchall()
+    for ch in rows:
+        try:
+            subject, text, body = challenge_mail(ch)
+            # Le défi part de l'adresse contactée elle-même : le correspondant sait à qui il a écrit.
+            # Prérequis : le domaine de la boîte est signé DKIM par ce serveur et son SPF l'autorise,
+            # sinon DMARC échoue chez le destinataire.
+            send_mail(ch["sender"], subject, text, body, ch["msgid"],
+                      sender=ch["mailbox"], display=f"{ch['mailbox']} via Belfroi Mail Protect")
+            c.execute("UPDATE challenges SET status='sent', sent_at=datetime('now') WHERE id=?", (ch["id"],))
+            log(f"défi #{ch['id']} envoyé à {ch['sender']} ({ch['mailbox']})")
+        except Exception as e:
+            c.execute("UPDATE challenges SET status='error' WHERE id=?", (ch["id"],))
+            log(f"défi #{ch['id']} échec : {e}")
+        c.commit()
+
+
+def release_message(c, row):
+    """Quarantaine -> INBOX pour un message précis (par Message-ID)."""
+    msgid = (row["msgid"] or "").strip()
+    if not re.match(r"^<[^<>\s]{3,250}>$", msgid):
+        return "sans Message-ID : à déplacer depuis la messagerie"
+    rc, out, err = doveadm("move", "-u", row["mailbox"], "INBOX",
+                           "mailbox", QUARANTINE, "header", "Message-ID", msgid)
+    if rc != 0:
+        return f"doveadm {rc}: {err.strip()[:200]}"
+    c.execute("UPDATE messages SET status='released' WHERE mailbox=? AND msgid=? AND status='quarantined'",
+              (row["mailbox"], msgid))
+    return "ok"
+
+
+def run_jobs(c):
+    for job in c.execute("SELECT * FROM jobs WHERE status='pending' ORDER BY id LIMIT 50").fetchall():
+        box, action, arg = job["mailbox"], job["action"], job["arg"] or ""
+        result = "ok"
+        try:
+            if box not in protected(c):
+                result = "boîte non protégée"
+            elif action == "release":
+                row = c.execute("SELECT * FROM messages WHERE id=? AND mailbox=?", (int(arg), box)).fetchone()
+                result = release_message(c, row) if row else "message introuvable"
+            elif action in ("allow", "block"):
+                addr = norm(arg)
+                c.execute("INSERT INTO senders(mailbox, addr, kind, source) VALUES (?,?,?, 'manuel') "
+                          "ON CONFLICT(mailbox, addr) DO UPDATE SET kind=excluded.kind, source='manuel'",
+                          (box, addr, action))
+                if action == "allow":
+                    for row in c.execute("SELECT * FROM messages WHERE mailbox=? AND sender=? AND status='quarantined'",
+                                         (box, addr)).fetchall():
+                        release_message(c, row)
+            elif action == "forget":
+                c.execute("DELETE FROM senders WHERE mailbox=? AND addr=?", (box, norm(arg)))
+            elif action == "allow_domain" or action == "block_domain":
+                kind = action.split("_")[0]
+                c.execute("INSERT INTO domains(mailbox, domain, kind, source) VALUES (?,?,?, 'manuel') "
+                          "ON CONFLICT(mailbox, domain) DO UPDATE SET kind=excluded.kind",
+                          (box, norm(arg).lstrip("@"), kind))
+            elif action == "forget_domain":
+                c.execute("DELETE FROM domains WHERE mailbox=? AND domain=?", (box, norm(arg).lstrip("@")))
+            else:
+                result = "action inconnue"
+        except Exception as e:
+            result = f"erreur : {e}"
+            log(f"job #{job['id']} {action} : {traceback.format_exc()}")
+        c.execute("UPDATE jobs SET status='done', done_at=datetime('now'), result=? WHERE id=?", (result, job["id"]))
+        c.commit()
+        log(f"job #{job['id']} {action} {arg} ({box}) -> {result}")
+
+
+def finish_solved(c):
+    for ch in c.execute("SELECT * FROM challenges WHERE status='solved'").fetchall():
+        allow_sender(c, ch["mailbox"], ch["sender"], "défi")
+        released = 0
+        for row in c.execute("SELECT * FROM messages WHERE mailbox=? AND sender=? AND status='quarantined' "
+                             "AND reason='unknown'", (ch["mailbox"], ch["sender"])).fetchall():
+            if release_message(c, row) == "ok":
+                released += 1
+        c.execute("UPDATE challenges SET status='done' WHERE id=?", (ch["id"],))
+        c.commit()
+        log(f"défi #{ch['id']} réussi par {ch['sender']} : {released} message(s) délivré(s)")
+    c.execute("UPDATE challenges SET status='expired' WHERE status IN ('pending','sent') "
+              f"AND created_at < datetime('now','-{CHALLENGE_DAYS} days')")
+    c.commit()
+
+
+def fetch_addresses(box, folder, since=None):
+    query = ["mailbox", folder] + (["savedsince", since] if since else ["all"])
+    rc, out, _ = doveadm("-f", "json", "fetch", "-u", box, "hdr.from hdr.to hdr.cc", *query, timeout=300)
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        return []
+    raw = [v for r in rows for v in r.values() if v]
+    return [norm(a) for _, a in getaddresses(raw) if "@" in a]
+
+
+def learn(c, box, first_run):
+    """Correspondants connus : tout ce qu'on a écrit (Envoyés) + à l'import, les expéditeurs déjà rangés."""
+    key = f"learned_at:{box}"
+    last = setting(c, key)
+    since = None if first_run or not last else last
+    n0 = c.execute("SELECT COUNT(*) FROM senders WHERE mailbox=?", (box,)).fetchone()[0]
+    for addr in fetch_addresses(box, SENT, since):
+        allow_sender(c, box, addr, "envoyés" if since else "import")
+    if first_run:
+        rc, out, _ = doveadm("mailbox", "list", "-u", box)
+        for folder in out.split("\n"):
+            folder = folder.strip()
+            if folder and folder not in SKIP_FOLDERS and folder != SENT:
+                for addr in fetch_addresses(box, folder):
+                    allow_sender(c, box, addr, "import")
+    c.commit()
+    set_setting(c, key, datetime.date.today().isoformat())  # doveadm savedsince : date seule
+    n1 = c.execute("SELECT COUNT(*) FROM senders WHERE mailbox=?", (box,)).fetchone()[0]
+    if n1 != n0:
+        log(f"{box} : {n1 - n0} correspondant(s) appris ({'import initial' if first_run else 'Envoyés'})")
+
+
+def digest(c, box):
+    today = datetime.date.today().isoformat()
+    key = f"digest_at:{box}"
+    if datetime.datetime.now().hour < DIGEST_HOUR or setting(c, key) == today:
+        return
+    set_setting(c, key, today)
+    rows = c.execute("SELECT * FROM messages WHERE mailbox=? AND status='quarantined' AND reason!='spam' "
+                     "AND ts > datetime('now','-1 day') ORDER BY id DESC LIMIT 40", (box,)).fetchall()
+    # le spam bloqué n est pas détaillé (trop nombreux), seulement compté
+    nspam = c.execute("SELECT COUNT(*) FROM messages WHERE mailbox=? AND reason='spam' "
+                      "AND ts > datetime('now','-1 day')", (box,)).fetchone()[0]
+    stats = c.execute("SELECT status, COUNT(*) n FROM messages WHERE mailbox=? AND ts > datetime('now','-1 day') "
+                      "GROUP BY status", (box,)).fetchall()
+    if not rows:
+        return
+    total = sum(r["n"] for r in stats)
+    lines = "\n".join(f"- {r['sender']} — {r['subject'] or '(sans objet)'}" for r in rows)
+    text = (f"{len(rows)} message(s) retenu(s) en quarantaine ces dernières 24 h sur {total} reçu(s).\n\n"
+            f"{lines}\n\n{nspam} spam(s) bloqué(s) en plus (visibles dans le tableau de bord).\n"
+            f"Les délivrer ou bloquer leur expéditeur : {SITE}/app\n")
+    items = "".join(
+        f"<tr><td style='padding:9px 0;border-bottom:1px solid #eee;font-size:14px'><strong>{html.escape(r['sender_name'] or r['sender'])}</strong>"
+        f"<br><span style='color:#666'>{html.escape(r['subject'] or '(sans objet)')}</span></td>"
+        f"<td style='padding:9px 0;border-bottom:1px solid #eee;font-size:12px;color:#888;text-align:right;white-space:nowrap'>"
+        f"{html.escape({'unknown': 'inconnu', 'spoof': 'usurpation', 'blocked': 'bloqué', 'spam': 'spam'}.get(r['reason'], r['reason']))}</td></tr>"
+        for r in rows)
+    inner = (f"<p style='margin:0 0 6px;font-size:22px;font-weight:700'>{len(rows)} message(s) retenu(s)</p>"
+             f"<p style='margin:0 0 18px;color:#555'>sur {total} reçu(s) ces dernières 24 h pour {html.escape(box)}"
+             f"{f', plus {nspam} spam(s) bloqué(s)' if nspam else ''}.</p>"
+             f"<table width='100%' cellpadding='0' cellspacing='0'>{items}</table>"
+             f"<p style='margin:22px 0'><a href='{SITE}/app' style='display:inline-block;background:#07297E;color:#fff;"
+             f"text-decoration:none;font-weight:700;padding:12px 20px'>Ouvrir le tableau de bord</a></p>")
+    send_mail(box, f"Belfroi Mail Protect : {len(rows)} message(s) en quarantaine", text,
+              layout("Récapitulatif", inner))
+    log(f"récapitulatif envoyé à {box} ({len(rows)} messages)")
+
+
+def main():
+    load_config(force=True)
+    log("démarrage")
+    last_site = last_learn = 0
+    while True:
+        try:
+            load_config()
+            c = db()
+            now = time.time()
+            if now - last_site > 60:
+                check_site(c)
+                last_site = now
+            run_jobs(c)
+            finish_solved(c)
+            send_challenges(c)
+            if now - last_learn > 300:
+                for box in protected(c):
+                    learn(c, box, first_run=not setting(c, f"learned_at:{box}"))
+                    digest(c, box)
+                last_learn = now
+            c.close()
+        except Exception:
+            log("boucle : " + traceback.format_exc())
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()

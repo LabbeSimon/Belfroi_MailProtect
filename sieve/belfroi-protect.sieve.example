@@ -1,0 +1,24 @@
+# Belfroi Mail Protect — généré par tools/bmp-gen-sieve, ne pas modifier à la main.
+# sieve_before2 : verdict de bmp-check pour les boîtes protégées.
+# Règle d'or : si bmp-check échoue, « execute » est faux et le message suit le circuit normal.
+require ["fileinto", "mailbox", "variables", "envelope", "vnd.dovecot.execute", "vnd.dovecot.filter", "vnd.dovecot.environment", "environment"];
+
+if environment :is "vnd.dovecot.username" ["contact@example.org", "alice@example.org"] {
+  set "bmp_box" "";
+  if environment :matches "vnd.dovecot.username" "*" { set :lower "bmp_box" "${1}"; }
+  set "bmp_from" "";
+  if envelope :all :matches "from" "*" { set "bmp_from" "${1}"; }
+  if execute :pipe :output "bmp_verdict" "bmp-check" ["${bmp_box}", "${bmp_from}"] {
+    if string :matches "${bmp_verdict}" "quarantine*" {
+      fileinto :create "Quarantaine";
+      stop;
+    }
+    if string :matches "${bmp_verdict}" "allow|*" {
+      filter "bmp-banner" ["${1}"];
+    }
+  }
+  if header :is "X-Spam" "Yes" {
+    fileinto "Junk";
+    stop;
+  }
+}

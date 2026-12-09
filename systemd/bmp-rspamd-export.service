@@ -1,0 +1,8 @@
+[Unit]
+Description=Belfroi Mail Protect : export des correspondants vers les maps rspamd
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bmp-rspamd-export
+Environment=BMP_CONFIG=/etc/belfroi-mail-protect/config.json
+Nice=10

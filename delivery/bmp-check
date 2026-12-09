@@ -1,0 +1,238 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-check — verdict de Belfroi Mail Protect, appelé par Dovecot pendant la livraison.
+
+Appelé depuis le script sieve généré par tools/bmp-gen-sieve (sieve_before2) via
+`execute :pipe :output`, avec l'utilisateur du livreur Dovecot. Reçoit le message sur stdin,
+écrit une ligne sur stdout :
+
+    verdict|raison|auth|déjà_reçus|domaine
+
+  verdict    « allow » ou « quarantine »
+  raison     self, internal, sender, domain, ecosystem, transactional, unknown, spoof, spam,
+             automated, blocked, bounce
+  auth       pass, fail ou none
+  déjà_reçus nombre de messages de cet expéditeur déjà délivrés ou libérés pour cette boîte
+  domaine    domaine de l'expéditeur
+
+Une boîte non protégée (ou une erreur) donne simplement « allow ».
+
+Règle d'or : au moindre doute ou à la moindre erreur, on répond « allow ».
+Un mail livré en trop vaut mieux qu'un mail perdu.
+
+Arguments : <boîte protégée> <expéditeur d'enveloppe>
+Configuration : /etc/belfroi-mail-protect/config.json (ou variable BMP_CONFIG).
+"""
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+from email.header import decode_header, make_header
+from email.parser import BytesHeaderParser
+from email.utils import parseaddr
+
+CONFIG = os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json")
+DEFAULT_DB = "/var/lib/belfroi-mail-protect/bmp.db"
+
+AUTO_LOCALPART = re.compile(
+    r"^(no-?reply|do-?not-?reply|ne-?pas-?repondre|noreply\w*|notifications?|notify|alerts?|"
+    r"mailer-daemon|postmaster|bounces?|bounce[-+].*|newsletters?|news|marketing|"
+    r"automated|daemon|root|calendar-notification|invitations?)$", re.I)
+
+# Objets des messages automatiques laissés passer sans défi (codes, commandes, factures…).
+# Remplaçable par « transactional_regex » dans la configuration.
+TRANSACTIONNEL_DEFAUT = (
+    r"(code|v[ée]rif|confirm|password|mot de passe|passcode|r[ée]initialis|reset|connexion|connect[ée]|log.?in|sign.?in|"
+    r"s[ée]curit|security|alerte|alert|commande|order|facture|invoice|re[çc]u|receipt|paiement|payment|pr[ée]l[èe]vement|"
+    r"rembours|refund|livraison|delivery|colis|parcel|exp[ée]di|shipped|rendez-vous|appointment|r[ée]servation|booking|"
+    r"\botp\b|2fa|activation|activate|bienvenue|welcome|abonnement|subscription|ticket|billet|convocation|"
+    r"rappel|reminder|[ée]ch[ée]ance|relev[ée]|statement|contrat|contract|sign)")
+
+
+def load_config():
+    with open(CONFIG, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def internal_patterns(hosts):
+    """Envois internes : soumission authentifiée, localhost ou envoi local (sendmail) sur notre MTA."""
+    hosts = [h.strip().lower() for h in hosts if h and h.strip()]
+    if not hosts:
+        return []
+    h = "(?:" + "|".join(re.escape(x) for x in hosts) + ")"
+    return [
+        re.compile(r"by " + h + r" \(Postfix\) with ESMTPS?A"),
+        re.compile(r"\(localhost \[127\.0\.0\.1\]\)\s+by " + h + r" \(Postfix\)"),
+        re.compile(r"by " + h + r" \(Postfix, from userid"),
+    ]
+
+
+def dec(value):
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(str(value)))).strip()
+    except Exception:
+        return str(value).strip()
+
+
+def read_headers():
+    """Lit l'en-tête puis vide le reste de stdin sans le garder (PJ lourdes)."""
+    raw = sys.stdin.buffer
+    head = bytearray()
+    while True:
+        line = raw.readline()
+        if not line:
+            break
+        head += line
+        if line in (b"\r\n", b"\n") or len(head) > 512 * 1024:
+            break
+    while raw.read(65536):
+        pass
+    return BytesHeaderParser().parsebytes(bytes(head))
+
+
+def spamd_symbols(msg):
+    """Symboles du PREMIER X-Spamd-Result (le nôtre : le milter l'ajoute en tête)."""
+    values = msg.get_all("X-Spamd-Result") or []
+    if not values:
+        return 0.0, set()
+    first = str(values[0])
+    m = re.search(r"\[\s*(-?[\d.]+)\s*/", first)
+    score = float(m.group(1)) if m else 0.0
+    return score, set(re.findall(r"\b([A-Z][A-Z0-9_]{2,})\(", first))
+
+
+def main():
+    mailbox = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
+    env_from = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+    msg = read_headers()
+
+    cfg = load_config()
+    protected = {x.strip().lower() for x in cfg.get("protected_mailboxes", []) if x and x.strip()}
+    allow_domains = {x.strip().lower() for x in cfg.get("trusted_domains", []) if x and x.strip()}
+    transactionnel = re.compile(cfg.get("transactional_regex") or TRANSACTIONNEL_DEFAUT, re.I)
+    interne_re = internal_patterns(cfg.get("mta_hostnames", []))
+    dedup_days = int(cfg.get("challenge_dedup_days", 7))
+
+    name, addr = parseaddr(dec(msg.get("From", "")))
+    sender = (addr or env_from).strip().lower()
+    subject = dec(msg.get("Subject", ""))[:300]
+    msgid = str(msg.get("Message-ID", "") or "").strip()[:300]
+    score, syms = spamd_symbols(msg)
+    auth_pass = bool(syms & {"DMARC_POLICY_ALLOW", "R_DKIM_ALLOW"}) or (
+        "R_SPF_ALLOW" in syms and env_from.split("@")[-1] == sender.split("@")[-1])
+    auth_fail = bool(syms & {"DMARC_POLICY_REJECT", "DMARC_POLICY_QUARANTINE"})
+    # Envoi interne : les en-têtes Received du haut (ajoutés par NOS serveurs, donc non falsifiables
+    # depuis l'extérieur) montrent une soumission authentifiée (ESMTPSA), localhost ou sendmail local.
+    tete = [str(r) for r in (msg.get_all("Received") or [])[:2]]
+    interne = any(p.search(r) for r in tete for p in interne_re)
+    if interne:
+        auth_pass, auth_fail = True, False
+    auth = "fail" if auth_fail else ("pass" if auth_pass else "none")
+
+    db = sqlite3.connect(cfg.get("database") or DEFAULT_DB, timeout=4)
+    db.execute("PRAGMA busy_timeout=4000")
+    setting = dict(db.execute("SELECT k, v FROM settings").fetchall())
+    if mailbox not in protected:
+        print("allow", end="")
+        return
+    # Protection réelle seulement si le site public répond (sinon les liens de défi seraient morts)
+    active = setting.get("mode") == "protect" and setting.get("https_ok") == "1"
+
+    domain = sender.split("@")[-1] if "@" in sender else ""
+    local = sender.split("@")[0] if "@" in sender else sender
+
+    def kind_of(table, col, val):
+        r = db.execute(f"SELECT kind FROM {table} WHERE mailbox=? AND {col}=?", (mailbox, val)).fetchone()
+        return r[0] if r else None
+
+    s_kind = kind_of("senders", "addr", sender)
+    d_kind = None
+    parts = domain.split(".")
+    for i in range(len(parts) - 1):
+        d_kind = kind_of("domains", "domain", ".".join(parts[i:]))
+        if d_kind:
+            break
+
+    automated = bool(
+        msg.get("List-Id") or msg.get("List-Unsubscribe")
+        or str(msg.get("Precedence", "")).strip().lower() in ("bulk", "list", "junk")
+        or str(msg.get("Auto-Submitted", "no")).strip().lower() not in ("", "no")
+        or AUTO_LOCALPART.match(local))
+
+    if not env_from or env_from == "<>":
+        verdict, reason = "allow", "bounce"
+    elif s_kind == "block" or d_kind == "block":
+        verdict, reason = "quarantine", "blocked"
+    elif (str(msg.get("X-Spam", "")).strip().lower() == "yes"
+          and not ((s_kind == "allow" or d_kind == "allow") and auth_pass)):
+        # Spam selon rspamd : retenu par Protect, sauf correspondant autorisé ET authentifié
+        verdict, reason = "quarantine", "spam"
+    elif (s_kind == "allow" or d_kind == "allow" or domain in allow_domains
+          or sender == mailbox):
+        verdict, reason = ("quarantine", "spoof") if auth_fail else ("allow", "known")
+    elif automated:
+        # Automate inconnu : les messages transactionnels passent, le reste (newsletters…) est retenu.
+        # Jamais de défi à un automate.
+        if transactionnel.search(subject or ""):
+            verdict, reason = "allow", "automated"
+        else:
+            verdict, reason = "quarantine", "automated"
+    elif auth_fail:
+        verdict, reason = "quarantine", "spoof"
+    else:
+        verdict, reason = "quarantine", "unknown"
+
+    # Raison détaillée transmise au bandeau (bmp-banner)
+    if reason == "known":
+        why = ("self" if sender == mailbox else "internal" if interne else "sender" if s_kind == "allow"
+               else "domain" if d_kind == "allow" else "ecosystem")
+    elif reason == "automated":
+        why = "transactional"
+    else:
+        why = reason
+    seen = db.execute("SELECT COUNT(*) FROM messages WHERE mailbox=? AND sender=? AND status IN ('delivered','released')",
+                      (mailbox, sender)).fetchone()[0]
+
+    status = "delivered" if verdict == "allow" else "quarantined"
+    if verdict == "quarantine" and not active:
+        verdict, status = "allow", "observed"
+
+    # Défi : seulement pour un inconnu AUTHENTIFIÉ (jamais vers une adresse usurpée),
+    # un seul défi en cours par expéditeur sur la fenêtre challenge_dedup_days.
+    challenge_id = None
+    if status == "quarantined" and reason == "unknown" and auth_pass:
+        row = db.execute(
+            "SELECT id FROM challenges WHERE mailbox=? AND sender=? AND status IN ('pending','sent') "
+            "AND created_at > datetime('now', ?) ORDER BY id DESC LIMIT 1",
+            (mailbox, sender, f"-{dedup_days} days")).fetchone()
+        if row:
+            challenge_id = row[0]
+        else:
+            cur = db.execute(
+                "INSERT INTO challenges(token, mailbox, sender, sender_name, subject, msgid) VALUES (?,?,?,?,?,?)",
+                (secrets.token_urlsafe(24), mailbox, sender, name[:120], subject, msgid))
+            challenge_id = cur.lastrowid
+
+    db.execute(
+        "INSERT INTO messages(mailbox, sender, sender_name, subject, msgid, verdict, reason, score, auth, challenge_id, status) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (mailbox, sender, name[:120], subject, msgid, verdict, reason, score, auth, challenge_id, status))
+    db.commit()
+    db.close()
+    print(f"{verdict}|{why}|{auth}|{seen}|{domain}", end="")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # jamais bloquer la livraison
+        try:
+            sys.stderr.write(f"bmp-check: {exc!r}\n")
+        except Exception:
+            pass
+        print("allow", end="")

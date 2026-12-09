@@ -1,0 +1,220 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-banner — bandeau Belfroi Mail Protect en haut des messages livrés : la raison de l'entrée
+dans la boîte (correspondant connu, domaine de confiance, message automatique…), à la manière
+des bandeaux d'avertissement d'Outlook.
+
+Filtre Sieve (vnd.dovecot.filter) : message sur stdin, message modifié sur stdout.
+Argument : « raison|auth|déjà_reçus|domaine » (sortie de bmp-check sans le verdict).
+Règle d'or : au moindre doute (message signé/chiffré, trop gros, erreur), on renvoie le message intact.
+Configuration : /etc/belfroi-mail-protect/config.json (banner_language, organization) ; facultative.
+"""
+import html
+import json
+import os
+import re
+import sys
+from email import policy
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.parser import BytesParser
+
+MAX = 15 * 1024 * 1024
+NAVY, VERT, BLEU, ORANGE = "#07297E", "#1b7f4c", "#1d5fbf", "#b86e00"
+
+
+CONFIG = os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json")
+
+# Textes du bandeau. {domain} = domaine de l'expéditeur, {org} = « organization » de la configuration.
+TEXTES = {
+    "fr": {
+        "self_spoof": ("Se présente comme votre propre adresse, mais l’envoi n’est pas authentifié : usurpation possible, "
+                       "ne cliquez sur rien."),
+        "self": "Envoyé depuis votre propre adresse (envoi authentifié).",
+        "internal": "Message interne : envoyé depuis le serveur {org} ou une boîte {org} authentifiée.",
+        "internal_noorg": "Message interne : envoyé depuis ce serveur ou une boîte authentifiée.",
+        "sender": "Correspondant connu : vous lui avez déjà écrit.",
+        "domain": "Domaine de confiance ({domain}).",
+        "ecosystem": "Écosystème {org} ({domain}).",
+        "ecosystem_noorg": "Domaine de confiance de l’organisation ({domain}).",
+        "transactional": "Message automatique (code, commande, facture…) d'un expéditeur que vous ne connaissez pas encore.",
+        "first": " Premier message reçu de sa part.",
+        "check": " Vérifiez avant de cliquer.",
+        "observed": "Nouvel expéditeur, laissé passer en mode observation.",
+        "auth": " Expéditeur authentifié.",
+        "noauth": " Expéditeur non authentifié : prudence avec les liens et les pièces jointes.",
+    },
+    "en": {
+        "self_spoof": ("Claims to be your own address, but the message is not authenticated: possible spoofing, "
+                       "do not click anything."),
+        "self": "Sent from your own address (authenticated).",
+        "internal": "Internal message: sent from the {org} server or an authenticated {org} mailbox.",
+        "internal_noorg": "Internal message: sent from this server or an authenticated mailbox.",
+        "sender": "Known correspondent: you have written to them before.",
+        "domain": "Trusted domain ({domain}).",
+        "ecosystem": "{org} ecosystem ({domain}).",
+        "ecosystem_noorg": "Organization trusted domain ({domain}).",
+        "transactional": "Automated message (code, order, invoice…) from a sender you do not know yet.",
+        "first": " First message received from them.",
+        "check": " Check before clicking.",
+        "observed": "New sender, let through in observation mode.",
+        "auth": " Sender authenticated.",
+        "noauth": " Sender not authenticated: be careful with links and attachments.",
+    },
+}
+
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def texte(why, auth, seen, domain, lang="fr", org=""):
+    T = TEXTES.get(lang) or TEXTES["fr"]
+    authentifie = auth == "pass"
+    if why == "self" and not authentifie:
+        return T["self_spoof"], ORANGE
+    if why == "self":
+        return T["self"], VERT
+    elif why == "internal":
+        return (T["internal"].format(org=org) if org else T["internal_noorg"]), VERT
+    elif why == "sender":
+        t, c = T["sender"], VERT
+    elif why == "domain":
+        t, c = T["domain"].format(domain=domain), BLEU
+    elif why == "ecosystem":
+        t, c = (T["ecosystem"].format(org=org, domain=domain) if org
+                else T["ecosystem_noorg"].format(domain=domain)), BLEU
+    elif why == "transactional":
+        t = T["transactional"]
+        if seen == 0:
+            t += T["first"]
+        t += T["check"]
+        c = ORANGE
+    elif why in ("unknown", "spoof", "spam", "automated", "blocked"):
+        t, c = T["observed"], ORANGE
+    else:
+        return None
+    if authentifie:
+        t += T["auth"]
+    elif why not in ("self",):
+        t += T["noauth"]
+        c = ORANGE
+    return t, c
+
+
+def bandeau_html(t, c):
+    return ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+            'style="margin:0 0 14px 0;border-collapse:collapse"><tr>'
+            f'<td style="border-left:4px solid {c};background:#f4f6fa;padding:9px 13px;'
+            'font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.45;color:#1a1a1a">'
+            f'<strong style="color:{NAVY}">Belfroi Mail Protect</strong> · {html.escape(t)}</td></tr></table>')
+
+
+def html_depuis_texte(corps, t, c):
+    """Mail en texte seul : version HTML propre (bandeau + texte tel quel, liens cliquables)."""
+    esc = html.escape(corps)
+    esc = re.sub(r"(https?://[^\s<>&]+)", r'<a href="\1">\1</a>', esc)
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:12px">'
+            + bandeau_html(t, c)
+            + '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1a1a1a;'
+            'white-space:pre-wrap;word-wrap:break-word">' + esc + "</div></body></html>")
+
+
+def alternative(texte_brut, t, c):
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(f"[Belfroi Mail Protect] {t}\n\n" + texte_brut, "plain", "utf-8"))
+    alt.attach(MIMEText(html_depuis_texte(texte_brut, t, c), "html", "utf-8"))
+    return alt
+
+
+def principal():
+    raw = sys.stdin.buffer.read()
+    try:
+        arg = sys.argv[1] if len(sys.argv) > 1 else ""
+        why, auth, seen, domain = (arg.split("|") + ["", "", "0", ""])[:4]
+        cfg = load_config()
+        r = texte(why, auth, int(seen or 0), domain,
+                  lang=str(cfg.get("banner_language") or "fr"), org=str(cfg.get("organization") or ""))
+        if not r or len(raw) > MAX:
+            raise ValueError("sans bandeau")
+        t, c = r
+        msg = BytesParser(policy=policy.compat32).parsebytes(raw)
+        if msg.get("X-Belfroi-Protect"):
+            raise ValueError("déjà traité")
+        ctype = msg.get_content_type()
+        if ctype in ("multipart/signed", "multipart/encrypted", "application/pkcs7-mime") or "pgp" in ctype:
+            raise ValueError("signé/chiffré")
+        a_html = any(p.get_content_type() == "text/html" for p in msg.walk())
+        # Texte seul sans version HTML : on ajoute une version HTML mise en forme
+        if not a_html:
+            cible, parent = None, None
+            if msg.get_content_type() == "text/plain":
+                cible = msg
+            elif msg.is_multipart():
+                for p in msg.walk():
+                    if p.is_multipart():
+                        for sous in p.get_payload():
+                            if (sous.get_content_type() == "text/plain"
+                                    and not (sous.get("Content-Disposition") or "").lower().startswith("attachment")):
+                                cible, parent = sous, p
+                                break
+                    if cible is not None:
+                        break
+            if cible is not None:
+                data = cible.get_payload(decode=True) or b""
+                cs = cible.get_content_charset() or "utf-8"
+                try:
+                    brut = data.decode(cs)
+                except (LookupError, UnicodeDecodeError):
+                    brut = data.decode("utf-8", errors="replace")
+                alt = alternative(brut, t, c)
+                if parent is None:
+                    for h in ("Content-Type", "Content-Transfer-Encoding", "MIME-Version"):
+                        del msg[h]
+                    msg["MIME-Version"] = "1.0"
+                    msg["Content-Type"] = alt["Content-Type"]
+                    msg.set_payload(alt.get_payload())
+                else:
+                    parent.set_payload([alt if x is cible else x for x in parent.get_payload()])
+                msg["X-Belfroi-Protect"] = f"{why}; auth={auth or 'none'}"
+                sys.stdout.buffer.write(msg.as_bytes())
+                return
+        faits = set()
+        for part in msg.walk():
+            pt = part.get_content_type()
+            if pt not in ("text/plain", "text/html") or pt in faits:
+                continue
+            if (part.get("Content-Disposition") or "").lower().startswith("attachment"):
+                continue
+            data = part.get_payload(decode=True)
+            if data is None:
+                continue
+            cs = part.get_content_charset() or "utf-8"
+            try:
+                corps = data.decode(cs)
+            except (LookupError, UnicodeDecodeError):
+                corps = data.decode("utf-8", errors="replace")
+            if pt == "text/html":
+                b = bandeau_html(t, c)
+                m = re.search(r"<body[^>]*>", corps, re.I)
+                corps = corps[:m.end()] + b + corps[m.end():] if m else b + corps
+            else:
+                corps = f"[Belfroi Mail Protect] {t}\n\n" + corps
+            del part["Content-Transfer-Encoding"]
+            part.set_payload(corps, "utf-8")
+            faits.add(pt)
+        if not faits:
+            raise ValueError("pas de partie texte")
+        msg["X-Belfroi-Protect"] = f"{why}; auth={auth or 'none'}"
+        sys.stdout.buffer.write(msg.as_bytes())
+    except Exception:
+        sys.stdout.buffer.write(raw)
+
+
+if __name__ == "__main__":
+    principal()

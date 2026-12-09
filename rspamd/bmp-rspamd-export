@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+bmp-rspamd-export — exporte vers des maps rspamd les correspondants et les domaines autorisés
+de Belfroi Mail Protect (toutes boîtes confondues). rspamd relit les maps tout seul.
+
+  correspondants.map       adresses autorisées (senders.kind = 'allow')
+  domaines-importants.map  domaines autorisés  (domains.kind = 'allow')
+
+Utilisées par CORRESPONDANT_CONNU et DOMAINE_IMPORTANT (local.d/multimap.conf), qui ne baissent
+le score que si DMARC passe (local.d/composites.conf).
+
+Lancé toutes les 15 min (systemd/bmp-rspamd-export.timer ou cron).
+Configuration : database et rspamd_maps_dir dans /etc/belfroi-mail-protect/config.json.
+"""
+import json
+import os
+import sqlite3
+
+CONFIG = os.environ.get("BMP_CONFIG", "/etc/belfroi-mail-protect/config.json")
+
+
+def write_map(path, rows):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for (v,) in rows:
+            f.write(f"{v}\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o644)
+
+
+def main():
+    with open(CONFIG, encoding="utf-8") as f:
+        cfg = json.load(f)
+    maps = cfg.get("rspamd_maps_dir") or "/etc/rspamd/local.d/maps"
+    db = sqlite3.connect(cfg.get("database") or "/var/lib/belfroi-mail-protect/bmp.db", timeout=10)
+    db.execute("PRAGMA busy_timeout=10000")
+    write_map(os.path.join(maps, "correspondants.map"),
+              db.execute("SELECT DISTINCT lower(addr) FROM senders WHERE kind='allow'").fetchall())
+    write_map(os.path.join(maps, "domaines-importants.map"),
+              db.execute("SELECT DISTINCT lower(domain) FROM domains WHERE kind='allow'").fetchall())
+    db.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+[Unit]
+Description=Belfroi Mail Protect (défis, quarantaine, récapitulatifs)
+After=network-online.target dovecot.service postfix.service
+Wants=network-online.target
+
+[Service]
+# Root : doveadm move/fetch sur les boîtes, envoi des défis depuis l'adresse protégée.
+ExecStart=/usr/local/sbin/belfroi-mailprotect
+Environment=BMP_CONFIG=/etc/belfroi-mail-protect/config.json
+Restart=always
+RestartSec=5
+Nice=5
+MemoryMax=150M
+
+[Install]
+WantedBy=multi-user.target
