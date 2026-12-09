@@ -5,3 +5,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 /config.json
+/rust/crates/bmp-tools/target/
+rust/crates/*/target/
+/rust/target/
+/rust/crates/bmp-preview/target/

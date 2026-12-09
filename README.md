@@ -160,10 +160,26 @@ rspamd/     rspamd rules, multimap/composites/settings, brand maps, corresponden
 tools/      bmp-gen-sieve (sieve scripts from the config), bmp-init-db
 systemd/    unit files for the services and the rspamd export timer
 docs/       installation and configuration
+rust/       Rust ports (see below)
 tests/      unittest suite, runs without any mail server
 ```
 
 Run the tests with `python3 -m unittest discover -s tests`.
+
+## Rust rewrite (in progress)
+
+BMP is being ported to Rust progressively, one component at a time, with the help of an AI assistant.
+The Python implementations remain in the repository and supported: each Rust port reads the same
+configuration and database, and is validated by the same test suite as the Python code it replaces.
+
+Ported so far:
+
+- `bmp-check` and `bmp-banner`: the `bmp` binary in `rust/` (`bmp check`, `bmp banner`). Installed under
+  the names `bmp-check` and `bmp-banner`, it is a drop-in replacement for the scripts (see
+  [docs/install.md](docs/install.md)). It takes about 3 ms per message instead of about 50 ms.
+
+Build it with `cargo build --release` in `rust/` (Rust 1.80 or later and a C compiler, SQLite is bundled),
+then run the suite against it with `BMP_IMPL=rust python3 -m unittest discover -s tests`.
 
 ## License
 

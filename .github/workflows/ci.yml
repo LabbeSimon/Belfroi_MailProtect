@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+            rust/crates/*/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/**/Cargo.lock', 'rust/**/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # Every crate is standalone: the root crate rust/ and each rust/crates/*.
+      - name: Build and test Rust crates
+        run: |
+          set -euo pipefail
+          for manifest in rust/Cargo.toml rust/crates/*/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            echo "::group::$manifest"
+            cargo build --release --manifest-path "$manifest"
+            cargo test --release --manifest-path "$manifest"
+            echo "::endgroup::"
+          done
+
+      - name: Python tests (Python implementation)
+        run: python3 -m unittest discover -s tests -v
+
+      # rust/ -> BMP_IMPL, rust/crates/bmp-foo -> BMP_FOO_IMPL.
+      - name: Python tests (Rust implementation)
+        run: |
+          set -euo pipefail
+          if [ -f rust/Cargo.toml ]; then export BMP_IMPL=rust; fi
+          for manifest in rust/crates/*/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            crate=$(basename "$(dirname "$manifest")")
+            var="$(echo "$crate" | tr 'a-z-' 'A-Z_')_IMPL"
+            export "$var=rust"
+          done
+          env | grep -E '^BMP_[A-Z_]*IMPL=' | sort
+          python3 -m unittest discover -s tests -v

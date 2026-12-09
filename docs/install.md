@@ -54,6 +54,18 @@ sievec /usr/lib/dovecot/sieve/belfroi-protect.sieve
 sievec /usr/lib/dovecot/sieve/spam-to-folder.sieve
 ```
 
+Optionally, use the Rust build of the two delivery helpers instead of the Python scripts: same arguments,
+output, configuration and database, about 3 ms per message instead of about 50 ms. It needs Rust 1.80 or
+later and a C compiler (SQLite is bundled). The binary picks its role from the name it is called by:
+
+```sh
+(cd rust && cargo build --release --locked)
+install -m 755 rust/target/release/bmp /usr/lib/dovecot/sieve/bmp-check
+install -m 755 rust/target/release/bmp /usr/lib/dovecot/sieve/bmp-banner
+```
+
+To go back, install the Python scripts again with the first command above.
+
 Then add the Dovecot settings from [`sieve/95-belfroi-mail-protect.conf`](../sieve/95-belfroi-mail-protect.conf)
 to `/etc/dovecot/conf.d/` (merge them with `90-sieve.conf` and `90-sieve-extprograms.conf` if you already
 set `sieve_plugins`, `sieve_global_extensions`, `sieve_before`…), and reload:

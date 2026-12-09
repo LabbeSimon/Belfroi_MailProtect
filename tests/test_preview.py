@@ -1,27 +1,18 @@
 """Aperçu des messages retenus (service/bmp-preview) : nettoyage HTML, liens, pièces jointes, Maildir, service."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
 import sqlite3
 import unittest
 
-from helpers import BOX, ROOT, Instance
+from helpers import BOX, Instance
+from preview_helpers import IMPL, load_preview
 import mails
+import mails_pieges
 
 CANARY = "http://canary.invalid"
 
-
-def load_preview():
-    path = os.path.join(ROOT, "service", "bmp-preview")
-    loader = importlib.machinery.SourceFileLoader("bmp_preview", path)
-    spec = importlib.util.spec_from_loader("bmp_preview", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
+# BMP_PREVIEW_IMPL=rust : mêmes tests contre rust/crates/bmp-preview (voir preview_helpers.py).
 P = load_preview()
 
 
@@ -144,6 +135,97 @@ class EncodingTests(unittest.TestCase):
         self.assertNotIn("Ancien message cité", d["snippet"])
         self.assertEqual([ln["url"] for ln in d["links"]],
                          ["https://framadate.example.org/abc123", "http://www.exemple-asso.example.org/agenda"])
+
+
+ACTIVE = ("<script", "<iframe", "<form", "<input", "<object", "<embed", "<svg", "<math", "<link", "<meta", "<base",
+          "<button", "<textarea", "<title", "<style", "javascript:", "vbscript:", "expression(", "position:",
+          "href=", "src=\"http", "src=\"//", "data:image/svg", "url(", "behavior", "binding")
+
+
+class PiegesTests(unittest.TestCase):
+    """Contournements classiques des assainisseurs et pièces déguisées (tests/mails_pieges.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = {name: P.build_preview(raw) for name, raw in mails_pieges.all_pieges(CANARY).items()}
+
+    def test_contournements_neutralises(self):
+        html = self.d["html-contournements"]["html"]
+        low = html.lower()
+        for bad in ACTIVE:
+            self.assertNotIn(bad, low, bad)
+        self.assertIsNone(re.search(r"\son\w+=", low))
+        self.assertIsNone(re.search(r"<[^>]*canary", low), "le témoin ne doit apparaître dans aucune balise")
+        self.assertTrue(set(re.findall(r"<([a-z0-9]+)", html)) <= P.ALLOWED_TAGS)
+        self.assertIn("<p>après svg</p>", html)
+        self.assertIn("<p>Fin</p>", html)
+
+    def test_liens_encodes_neutralises(self):
+        links = {ln["text"]: ln for ln in self.d["html-contournements"]["links"]}
+        for text in ("entité tabulation", "entité j", "data", "vbscript"):
+            self.assertEqual(links[text]["kind"], "blocked", text)
+
+    def test_liens_ambigus(self):
+        links = self.d["liens-ambigus"]["links"]
+        self.assertTrue(links[3]["host_unicode"])  # punycode décodé et signalé
+        self.assertTrue(any("Port inhabituel (8443)" in w for w in links[4]["warnings"]))
+        self.assertEqual((links[5]["kind"], links[5]["domain"]), ("mailto", "example.com"))
+        self.assertEqual(links[6]["kind"], "tel")
+        self.assertFalse(links[7]["mismatch"])
+        self.assertEqual(links[8]["kind"], "blocked")
+
+    def test_pieces_deguisees(self):
+        att = {a["name"]: a for a in self.d["pieces-deguisees"]["attachments"]}
+        self.assertEqual(att["lisez-moi.txt"]["level"], "danger")
+        self.assertIn("Archive dans l’archive.", [x["text"] for x in att["dossier.zip"]["alerts"]])
+        self.assertIn("Archive illisible ou corrompue.", [x["text"] for x in att["abime.zip"]["alerts"]])
+        self.assertEqual(att["logo.png"]["level"], "ok")
+
+    def test_message_malforme(self):
+        d = self.d["malforme"]
+        self.assertEqual(d["html"], "<p>café</p>")
+        self.assertEqual(d["headers"]["message_id"], "<malforme@test.example>")
+        self.assertEqual(d["headers"]["from_addr"], "a@example.org")  # le premier From, comme Python
+
+
+@unittest.skipUnless(IMPL == "rust", "durcissements propres à la version Rust")
+class DurcissementsRustTests(unittest.TestCase):
+    """Cas où la version Rust est volontairement plus stricte que la version Python."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = {name: P.build_preview(raw) for name, raw in mails_pieges.all_pieges(CANARY).items()}
+
+    def test_domaine_du_navigateur(self):
+        links = self.d["liens-ambigus"]["links"]
+        # « \ » avant « @ » : le navigateur ouvre evil.example.org, pas banque.example.com.
+        self.assertEqual((links[0]["host"], links[0]["domain"]), ("evil.example.org", "example.org"))
+        self.assertTrue(links[0]["mismatch"])
+        self.assertTrue(any("ambiguë" in w for w in links[0]["warnings"]))
+        self.assertEqual(links[1]["host"], "evil.example.org")  # hôte encodé en %…
+        self.assertEqual(links[2]["host"], "203.0.113.7")  # IP en hexadécimal
+        self.assertTrue(links[2]["mismatch"])
+        self.assertTrue(any("adresse IP" in w for w in links[2]["warnings"]))
+
+    def test_style_qui_deborde(self):
+        html = self.d["html-contournements"]["html"]
+        self.assertIn('<p style="color:red">quote</p>', html)
+
+    def test_pieces_deguisees(self):
+        att = {a["name"]: a for a in self.d["pieces-deguisees"]["attachments"]}
+        self.assertIn("page web", " ".join(x["text"] for x in att["facture.pdf"]["alerts"]))
+        self.assertIn("JavaScript", " ".join(x["text"] for x in att["avis.pdf"]["alerts"]))
+        self.assertEqual(att["carnet.one"]["level"], "danger")
+
+    def test_ressources_des_balises_retirees_comptees(self):
+        b = P.build_preview(mails.html_piege(CANARY))["blocked"]
+        self.assertEqual(b["scripts"], 3)  # <body onload> compris
+        self.assertEqual(b["remote_images"], 3)  # <body background> compris
+
+    def test_liens_imbriques_fermes(self):
+        d = P.sanitize_html('<a href="https://a.example.org/">un<a href="https://b.example.org/">deux</a></a>')
+        self.assertEqual([ln["text"] for ln in d["links"]], ["un", "deux"])
+        self.assertNotIn("<a", d["html"].split("</a>")[0][3:])
 
 
 class ServiceTests(unittest.TestCase):

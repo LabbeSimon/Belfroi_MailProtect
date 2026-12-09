@@ -1,0 +1,23 @@
+[package]
+name = "bmp-service"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Belfroi Mail Protect background service (challenges, jobs, learning, digests)"
+publish = false
+
+[[bin]]
+name = "belfroi-mailprotect-rs"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls-native-certs = "0.8"
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

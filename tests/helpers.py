@@ -13,6 +13,15 @@ BANNER = os.path.join(ROOT, "delivery", "bmp-banner")
 GEN_SIEVE = os.path.join(ROOT, "tools", "bmp-gen-sieve")
 SCHEMA = os.path.join(ROOT, "service", "schema.sql")
 
+# BMP_IMPL=rust : la même suite contre le binaire Rust (rust/target/release/bmp, ou BMP_RUST_BIN).
+if os.environ.get("BMP_IMPL") == "rust":
+    RUST_BIN = os.environ.get("BMP_RUST_BIN") or os.path.join(ROOT, "rust", "target", "release", "bmp")
+    CHECK_CMD = [RUST_BIN, "check"]
+    BANNER_CMD = [RUST_BIN, "banner"]
+else:
+    CHECK_CMD = [sys.executable, CHECK]
+    BANNER_CMD = [sys.executable, BANNER]
+
 BOX = "alice@example.org"
 
 
@@ -64,12 +73,12 @@ class Instance:
     def check(self, message, mailbox=BOX, env_from=None):
         if env_from is None:
             env_from = extract_from(message)
-        p = subprocess.run([sys.executable, CHECK, mailbox, env_from], input=message.encode("utf-8"),
+        p = subprocess.run(CHECK_CMD + [mailbox, env_from], input=message.encode("utf-8"),
                            capture_output=True, env=self.env(), timeout=30)
         return p.stdout.decode("utf-8")
 
     def banner(self, raw, arg):
-        p = subprocess.run([sys.executable, BANNER, arg], input=raw, capture_output=True,
+        p = subprocess.run(BANNER_CMD + [arg], input=raw, capture_output=True,
                            env=self.env(), timeout=30)
         return p.stdout
 
